@@ -1,0 +1,19 @@
+[bundle]
+name = "voxlan"
+id = "app.voxlan"
+icon = "assets/icon.icns"
+category = "public.app-category.utilities"
+formats = ["app-zip"]
+
+[bundle.usage]
+NSMicrophoneUsageDescription = "To send this Mac's microphone to another computer."
+NSCameraUsageDescription = "To send this Mac's camera to another computer."
+NSLocalNetworkUsageDescription = "To find your phone on this network."
+
+[android]
+manifest = "android/AndroidManifest.xml"
+res = "android/res"
+sources = ["android/src"]
+lib_name = "voxlan"
+activity = "app.voxlan.MainActivity"
+abis = ["arm64-v8a"]
