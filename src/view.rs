@@ -6,6 +6,11 @@ use crate::link::sender::Phase;
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, TextInput};
 
+static MARK: Icon = Icon {
+    name: "mark",
+    view: 24.0,
+    body: r#"<rect x="2" y="3" width="2.8" height="6" rx="1.4" fill="currentColor"/><rect x="6.3" y="4.8" width="2.8" height="8.8" rx="1.4" fill="currentColor"/><rect x="10.6" y="6.6" width="2.8" height="11.6" rx="1.4" fill="currentColor"/><rect x="14.9" y="4.8" width="2.8" height="8.8" rx="1.4" fill="currentColor"/><rect x="19.2" y="3" width="2.8" height="6" rx="1.4" fill="currentColor"/>"#,
+};
 static MIC: Icon = Icon {
     name: "mic",
     view: 24.0,
@@ -27,7 +32,7 @@ fn kit(dark: bool) -> Kit {
     .with_touch_controls(SENDS_BY_DEFAULT)
 }
 
-/// The one strong colour, and it only ever means "someone can hear you".
+/// The one strong colour. Outside the logo it only ever means "someone can hear you".
 fn on_air_color() -> Color {
     Color::srgb(0xE8502E)
 }
@@ -55,6 +60,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let header = row()
         .w_full()
         .items_center()
+        .gap(8.0)
+        .child(icon(&MARK, 22.0).color(on_air_color()))
         .child(text("voxlan").font(big(17.0)).color(k.c.text_base))
         .child(el().grow(1.0))
         .child(roles);

@@ -128,15 +128,15 @@ fn headless() -> bool {
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 const TRAY_SIZE: u32 = 36;
 
-/// Three sound bars. Not worth shipping a PNG for.
+/// The logo's five bars. Not worth shipping a PNG for.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn tray_pixels() -> Vec<u8> {
     let mut px = vec![0; (TRAY_SIZE * TRAY_SIZE * 4) as usize];
-    for (x0, half) in [(6, 6), (15, 13), (24, 8)] {
-        for y in 18 - half..18 + half {
-            for x in x0..x0 + 6 {
+    for (x0, top, bottom) in [(2, 3, 15), (9, 6, 24), (16, 10, 33), (23, 6, 24), (30, 3, 15)] {
+        for y in top..bottom {
+            for x in x0..x0 + 4 {
                 // Knock the corners off.
-                let edge = (x == x0 || x == x0 + 5) && (y == 18 - half || y == 17 + half);
+                let edge = (x == x0 || x == x0 + 3) && (y == top || y == bottom - 1);
                 px[((y * TRAY_SIZE + x) * 4 + 3) as usize] = if edge { 90 } else { 255 };
             }
         }
