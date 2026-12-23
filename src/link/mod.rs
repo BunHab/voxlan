@@ -10,9 +10,11 @@ pub mod host;
 pub mod secure;
 pub mod sender;
 
-/// 10 ms at 48 kHz. As 16-bit PCM it fits one datagram, so there is no codec to run.
-pub const FRAME: usize = 480;
 pub const RATE: u32 = 48_000;
+/// Sound waits this long to fill a packet, so it's short.
+pub const FRAME_MS: u64 = 5;
+/// As 16-bit PCM it fits one datagram, so there is no codec to run.
+pub const FRAME: usize = RATE as usize / 1000 * FRAME_MS as usize;
 
 /// Receivers answer probes here.
 pub const PROBE_PORT: u16 = 47_800;

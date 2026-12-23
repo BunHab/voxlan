@@ -301,7 +301,27 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
     }
 }
 
+/// A game running at the same time shouldn't hold the sound up.
+fn hurry() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        const TIME_CRITICAL: i32 = 15;
+        // SAFETY: plain calls into kernel32 about this very thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), TIME_CRITICAL) };
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: only affects this thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 fn receive(shared: &Shared, udp: &UdpSocket) {
+    hurry();
     let mut buf = [0; 2048];
     let mut pcm = [0; 2048];
     while !shared.stop.load(Relaxed) {

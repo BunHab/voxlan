@@ -64,12 +64,12 @@ fn backend(push: OnSamples, fail: OnError) -> Result<Box<dyn Any + Send>, String
                 } else {
                     idle += 1;
                 }
-                if idle % 100 == 99
+                if idle % 200 == 199
                     && let Some(VoiceState::Failed(e)) = watch.upgrade().map(|v| v.state())
                 {
                     return fail(e);
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
         })
         .map_err(|e| e.to_string())?;

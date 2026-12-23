@@ -1,17 +1,25 @@
 //! Turns datagrams that arrive whenever they like into a steady stream.
 //!
 //! Packets land in a small ring by sequence number and a fractional read cursor follows behind
-//! the newest one. The gap between them is the latency. Two clocks never agree exactly, so the
-//! cursor runs a hair fast or slow to hold that gap, which is far too little to hear.
+//! the newest one. The gap between them is the latency. It is kept as small as the network has
+//! shown it can be, plus a little. Two clocks never agree exactly, so the cursor runs a hair
+//! fast or slow to hold that gap, which is far too little to hear.
 
 use crate::link::{FRAME, RATE};
 
-const SLOTS: usize = 64;
+const SLOTS: usize = 128;
 const MS: f64 = RATE as f64 / 1000.0;
-const MIN_TARGET: f64 = 25.0 * MS;
+const START: f64 = 30.0 * MS;
+const MIN_TARGET: f64 = 8.0 * MS;
 const MAX_TARGET: f64 = 160.0 * MS;
-/// Most the cursor may drift from real time: 0.4%, about 7 cents.
-const MAX_BEND: f64 = 0.004;
+/// Kept on top of the worst delay seen lately.
+const SPARE: f64 = 4.0 * MS;
+/// Most the cursor may drift from real time: 0.5%, about 9 cents.
+const MAX_BEND: f64 = 0.005;
+/// How long things have to go well before the gap gets smaller. Doubles every time making it
+/// smaller turns out to be a mistake.
+const PATIENCE: usize = 2 * RATE as usize;
+const MAX_PATIENCE: usize = 32 * RATE as usize;
 /// 2 ms fades hide the edges of anything missing.
 const FADE: f32 = 1.0 / 96.0;
 
@@ -27,7 +35,13 @@ pub struct Jitter {
     gap: f64,
     gain: f32,
     held: f32,
+    /// Samples played since the last look at the target.
     calm: usize,
+    patience: usize,
+    /// The gap got smaller since it last ran dry.
+    dared: bool,
+    /// How far below the usual gap things got in that time.
+    dip: f64,
     pub lost: u64,
     /// The mic is muted, so running dry is expected and not the network's fault.
     pub muted: bool,
@@ -40,12 +54,15 @@ impl Default for Jitter {
             filled: [false; SLOTS],
             head: 0,
             cursor: 0.0,
-            target: 40.0 * MS,
+            target: START,
             playing: false,
             gap: 0.0,
             gain: 0.0,
             held: 0.0,
             calm: 0,
+            patience: PATIENCE,
+            dared: false,
+            dip: 0.0,
             lost: 0,
             muted: false,
         }
@@ -94,13 +111,15 @@ impl Jitter {
 
         let gap = end - self.cursor;
         // A burst after a stall leaves us far behind. Jump rather than crawl.
-        if gap > self.target + 120.0 * MS {
+        if gap > self.target + 60.0 * MS {
             self.cursor = end - self.target;
             self.gap = self.target;
             self.gain = 0.0;
         }
-        self.gap += (gap - self.gap) * 0.05;
-        let step = 1.0 + ((self.gap - self.target) / (200.0 * MS)).clamp(-1.0, 1.0) * MAX_BEND;
+        self.gap += (gap - self.gap) * 0.02;
+        self.dip = self.dip.max(self.gap - (gap - out.len() as f64));
+        // Aims to be back on target in two seconds.
+        let step = 1.0 + ((self.gap - self.target) / (2.0 * RATE as f64)).clamp(-MAX_BEND, MAX_BEND);
 
         for (n, o) in out.iter_mut().enumerate() {
             if self.cursor + 2.0 >= end {
@@ -109,8 +128,12 @@ impl Jitter {
                 if !self.muted {
                     // The network is worse than we assumed.
                     self.target = (self.target + 10.0 * MS).min(MAX_TARGET);
+                    if std::mem::take(&mut self.dared) {
+                        self.patience = (self.patience * 2).min(MAX_PATIENCE);
+                    }
                 }
                 self.calm = 0;
+                self.dip = 0.0;
                 return self.fade_out(&mut out[n..]);
             }
             let at = self.cursor.floor() as i64;
@@ -132,11 +155,15 @@ impl Jitter {
             self.cursor += step;
         }
 
-        // Ease back towards low latency once things have been fine for ten seconds.
         self.calm += out.len();
-        if self.calm > 10 * RATE as usize {
+        if self.calm > self.patience {
+            // Halfway there each time, in case it was luck.
+            let enough = (self.dip + SPARE).max(MIN_TARGET);
+            let less = (self.target - enough).max(0.0) / 2.0;
+            self.dared |= less > MS;
+            self.target -= less;
             self.calm = 0;
-            self.target = (self.target - 5.0 * MS).max(MIN_TARGET);
+            self.dip = 0.0;
         }
     }
 
@@ -174,6 +201,9 @@ fn hermite(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::FRAME_MS;
+
+    const PER_SEC: usize = 1000 / FRAME_MS as usize;
 
     fn tone(from: usize) -> [i16; FRAME] {
         std::array::from_fn(|i| {
@@ -185,15 +215,15 @@ mod tests {
     /// Plays `secs` through the buffer. `clock` is how fast the sender's clock runs, `deliver`
     /// says when (in ms after capture) each packet shows up, or `None` for lost.
     fn run(secs: usize, clock: f64, deliver: impl Fn(u32) -> Option<f64>) -> (Jitter, Vec<f32>) {
-        let mut packets: Vec<(f64, u32)> = (0..secs as u32 * 100)
-            .filter_map(|s| deliver(s).map(|late| ((s + 1) as f64 * 10.0 / clock + late, s)))
+        let mut packets: Vec<(f64, u32)> = (0..(secs * PER_SEC) as u32)
+            .filter_map(|s| deliver(s).map(|late| ((s + 1) as f64 * FRAME_MS as f64 / clock + late, s)))
             .collect();
         packets.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut j = Jitter::default();
         let mut out = vec![];
         let mut next = packets.into_iter().peekable();
-        for block in 0..secs * 100 - 20 {
-            while next.peek().is_some_and(|p| p.0 <= block as f64 * 10.0) {
+        for block in 0..secs * PER_SEC - 40 {
+            while next.peek().is_some_and(|p| p.0 <= block as f64 * FRAME_MS as f64) {
                 let s = next.next().unwrap().1;
                 j.push(s, &tone(s as usize * FRAME));
             }
@@ -218,7 +248,7 @@ mod tests {
         assert!(biggest_step(&out) < SMOOTH);
         let rms = (out[RATE as usize..].iter().map(|s| s * s).sum::<f32>() / (out.len() - RATE as usize) as f32).sqrt();
         assert!((rms - 0.345).abs() < 0.01, "{rms}");
-        assert!(j.latency_ms() < 45.0, "{}", j.latency_ms());
+        assert!(j.latency_ms() < 16.0, "{}", j.latency_ms());
     }
 
     #[test]
@@ -228,20 +258,30 @@ mod tests {
             assert_eq!(j.lost, 0);
             assert!(j.playing);
             assert!(biggest_step(&out) < SMOOTH);
-            assert!((15.0..70.0).contains(&j.latency_ms()), "{}", j.latency_ms());
+            assert!((5.0..22.0).contains(&j.latency_ms()), "{}", j.latency_ms());
         }
     }
 
     #[test]
     fn lost_and_reordered_packets_do_not_click() {
-        let (j, out) = run(20, 1.0, |s| if s % 37 == 5 { None } else { Some((s % 7) as f64 * 4.0) });
+        let (j, out) = run(20, 1.0, |s| if s % 37 == 5 { None } else { Some((s % 7) as f64 * 3.0) });
         assert!(j.lost > 0);
         assert!(biggest_step(&out) < SMOOTH * 1.5, "{}", biggest_step(&out));
     }
 
     #[test]
+    fn a_shaky_network_costs_delay_but_settles_down() {
+        // Now and then everything is held up for 25 ms.
+        let late = |s: u32| 1.0 + (25.0 - (s % 500) as f64 * FRAME_MS as f64).max(0.0);
+        let (j, out) = run(120, 1.0, |s| Some(late(s)));
+        assert!(j.playing);
+        assert!((25.0..60.0).contains(&j.latency_ms()), "{}", j.latency_ms());
+        assert!(out[out.len() / 2..].chunks(FRAME).all(|c| c.iter().any(|s| s.abs() > 0.1)), "ran dry late on");
+    }
+
+    #[test]
     fn recovers_after_the_mic_goes_quiet() {
-        let (j, out) = run(6, 1.0, |s| if (200..300).contains(&s) { None } else { Some(1.0) });
+        let (j, out) = run(6, 1.0, |s| if (400..600).contains(&s) { None } else { Some(1.0) });
         assert!(j.playing);
         assert!(out[RATE as usize * 5 / 2..RATE as usize * 29 / 10].iter().all(|s| *s == 0.0));
         assert!(out[RATE as usize * 4..].iter().any(|s| s.abs() > 0.4));

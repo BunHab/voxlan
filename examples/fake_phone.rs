@@ -5,7 +5,7 @@ use std::io::BufRead;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use voxlan::link::sender::{Phase, Sender};
-use voxlan::link::{FRAME, RATE};
+use voxlan::link::{FRAME, FRAME_MS, RATE};
 use voxlan::store::Store;
 
 fn main() {
@@ -31,6 +31,6 @@ fn main() {
             }
             last = Some(phase);
         }
-        std::thread::sleep((start + Duration::from_millis(10 * (block + 1))).saturating_duration_since(Instant::now()));
+        std::thread::sleep((start + Duration::from_millis(FRAME_MS * (block + 1))).saturating_duration_since(Instant::now()));
     }
 }

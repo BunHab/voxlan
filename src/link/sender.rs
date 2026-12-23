@@ -319,6 +319,8 @@ impl Shared {
         let any: std::net::IpAddr = if peer.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
         let udp = UdpSocket::bind((any, 0))?;
         udp.connect(peer)?;
+        // Marks it as a call, which good routers and Wi-Fi chips let through first.
+        let _ = socket2::SockRef::from(&udp).set_tos_v4(0xB8);
         let line = Arc::new(Line {
             session: hs.session,
             channel: hs.channel,

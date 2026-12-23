@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use voxlan::link::host::Host;
 use voxlan::link::sender::{Phase, Sender};
-use voxlan::link::{FRAME, Notify, RATE};
+use voxlan::link::{FRAME, FRAME_MS, Notify, RATE};
 use voxlan::store::Store;
 
 fn quiet() -> Notify {
@@ -38,10 +38,13 @@ fn pair(h: &Host, s: &Sender) {
 
 /// Feeds a tone in real time while pulling the mix, and returns what came out.
 fn talk(h: &Host, s: &Sender, ms: usize) -> Vec<f32> {
-    let mix = h.mixer();
+    hear(h.mixer(), s, ms)
+}
+
+fn hear(mix: impl Fn(&mut [f32]), s: &Sender, ms: usize) -> Vec<f32> {
     let mut out = vec![];
     let start = Instant::now();
-    for block in 0..ms / 10 {
+    for block in 0..ms / FRAME_MS as usize {
         let tone: Vec<f32> = (0..FRAME)
             .map(|i| ((block * FRAME + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
             .collect();
@@ -49,7 +52,7 @@ fn talk(h: &Host, s: &Sender, ms: usize) -> Vec<f32> {
         let mut buf = [0.0; FRAME];
         mix(&mut buf);
         out.extend(buf);
-        std::thread::sleep((start + Duration::from_millis(10 * (block as u64 + 1))).saturating_duration_since(Instant::now()));
+        std::thread::sleep((start + Duration::from_millis(FRAME_MS * (block as u64 + 1))).saturating_duration_since(Instant::now()));
     }
     out
 }

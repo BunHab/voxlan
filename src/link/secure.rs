@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"voxlan/1";
+const PROLOGUE: &[u8] = b"voxlan/2";
 /// Datagrams and the TCP stream share one key, so they get separate halves of the nonce space.
 const DATAGRAM: u64 = 1 << 63;
 const TAG: usize = 16;
