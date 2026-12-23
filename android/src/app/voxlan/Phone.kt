@@ -2,12 +2,16 @@ package app.voxlan
 
 import android.Manifest.permission.CAMERA
 import android.Manifest.permission.RECORD_AUDIO
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import java.lang.ref.WeakReference
 
@@ -57,6 +61,12 @@ object Phone {
         camera = null
     }
 
+    /** The app is on screen again, which is the one time Android lets a mic that failed restart. */
+    fun shown() {
+        if (!wantsMic || MicService.on) return
+        if (app.checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) runMic() else answered(ASK_MIC, false)
+    }
+
     fun answered(request: Int, granted: Boolean) {
         when (request) {
             ASK_MIC -> if (granted) runMic() else if (wantsMic) failed(false, "voxlan can't hear you without the microphone permission.")
@@ -68,9 +78,25 @@ object Phone {
         if (!wantsMic) return
         try {
             app.startForegroundService(Intent(app, MicService::class.java))
+            askToStayAwake()
         } catch (e: RuntimeException) {
             // Android won't let an app start listening from the background.
             failed(false, "Open voxlan on the phone to turn the microphone on.")
+        }
+    }
+
+    /** Some phones stop even a running mic after a while with the screen off, unless told not to. Asks once. */
+    @SuppressLint("BatteryLife")
+    private fun askToStayAwake() {
+        val a = activity.get() ?: return
+        val asked = app.getSharedPreferences("voxlan", Context.MODE_PRIVATE)
+        if (asked.getBoolean("battery", false)) return
+        if (app.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName)) return
+        asked.edit().putBoolean("battery", true).apply()
+        try {
+            a.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${app.packageName}")))
+        } catch (e: ActivityNotFoundException) {
+            // Not every phone has this screen.
         }
     }
 

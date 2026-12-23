@@ -17,6 +17,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
 import kotlin.concurrent.thread
+import kotlin.system.exitProcess
 
 /** Keeps the mic running with the screen off. */
 class MicService : Service() {
@@ -40,6 +41,7 @@ class MicService : Service() {
         }
         if (!running) {
             running = true
+            on = true
             stayAwake()
             thread(name = "voxlan-mic") { record() }
         }
@@ -48,12 +50,21 @@ class MicService : Service() {
 
     override fun onDestroy() {
         running = false
+        on = false
         wake?.release()
         wifi?.release()
     }
 
-    /** Swiping the app away means stop, not "keep listening quietly". */
-    override fun onTaskRemoved(rootIntent: Intent?) = stopSelf()
+    /** Swiping the app away means stop, not "keep listening quietly". Exiting also hangs up. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopSelf()
+        exitProcess(0)
+    }
+
+    private fun giveUp(why: String) {
+        Phone.failed(false, why)
+        stopSelf()
+    }
 
     @SuppressLint("MissingPermission")
     private fun record() {
@@ -63,18 +74,18 @@ class MicService : Service() {
         val mic = try {
             AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO, format, maxOf(least, FRAME * 4 * 4))
         } catch (e: RuntimeException) {
-            return Phone.failed(false, "Couldn't open the microphone.")
+            return giveUp("Couldn't open the microphone.")
         }
         try {
             mic.startRecording()
             val buf = FloatArray(FRAME)
             while (running) {
                 val n = mic.read(buf, 0, FRAME, AudioRecord.READ_BLOCKING)
-                if (n < 0) return Phone.failed(false, "The microphone stopped.")
+                if (n < 0) return giveUp("The microphone stopped.")
                 Phone.audio(buf, n)
             }
         } catch (e: IllegalStateException) {
-            Phone.failed(false, "Couldn't open the microphone. Is another app using it?")
+            giveUp("Couldn't open the microphone. Is another app using it?")
         } finally {
             mic.release()
         }
@@ -104,8 +115,10 @@ class MicService : Service() {
             .build()
     }
 
-    private companion object {
-        const val RATE = 48_000
-        const val FRAME = 480
+    companion object {
+        @Volatile var on = false
+            private set
+        private const val RATE = 48_000
+        private const val FRAME = 480
     }
 }

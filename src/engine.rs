@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 /// Phones send, computers receive, unless told otherwise.
 pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
-/// Phones may not turn the mic back on from the background, so leave it on through short gaps.
-const LINGER: Duration = Duration::from_secs(120);
+/// A sleeping phone may not turn the mic back on, so leave it on while the computer is away for
+/// a bit: a restart, or a walk out of Wi-Fi range.
+const LINGER: Duration = Duration::from_secs(600);
 const METER: Duration = Duration::from_millis(50);
 
 /// Everything the window shows.
@@ -131,7 +132,19 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// There is only ever one. Android can throw the window away while the phone sleeps and make
+    /// a new one later, which should pick up where the old one was.
     pub fn start(ui: rune::Waker) -> Engine {
+        static ONE: Mutex<Option<Engine>> = Mutex::new(None);
+        let mut one = ONE.lock().unwrap();
+        if let Some(e) = &*one {
+            *e.inner.ui.lock().unwrap() = Some(ui);
+            return e.clone();
+        }
+        one.insert(Engine::new(ui)).clone()
+    }
+
+    fn new(ui: rune::Waker) -> Engine {
         let store = Store::open();
         let settings = store.get();
         let sends = settings.sends.unwrap_or(SENDS_BY_DEFAULT);
@@ -174,6 +187,10 @@ impl Engine {
 
     pub fn set_visible(&self, visible: bool) {
         self.inner.visible.store(visible, Relaxed);
+        if visible && self.sender().is_some() {
+            // Old news from while the phone was asleep. It comes back if it's still true.
+            *self.inner.trouble.lock().unwrap() = None;
+        }
         self.inner.bell.ring();
     }
 

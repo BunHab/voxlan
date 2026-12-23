@@ -10,6 +10,11 @@ class MainActivity : RuneActivity() {
         super.onCreate(savedInstanceState)
     }
 
+    override fun onStart() {
+        super.onStart()
+        Phone.shown()
+    }
+
     override fun onRequestPermissionsResult(request: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(request, permissions, results)
         Phone.answered(request, results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
