@@ -1,10 +1,11 @@
 //! The parts Android only offers to Java. The other half is `android/src/app/voxlan/Phone.kt`.
 
+use crate::audio::aaudio;
 use crate::audio::capture::{OnError, OnSamples};
 use crate::camera::OnJpeg;
 use crate::store;
 use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
-use jni::sys::{jboolean, jint};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::{Mutex, OnceLock};
 
@@ -64,10 +65,31 @@ extern "system" fn Java_app_voxlan_Phone_audio<'l>(env: JNIEnv<'l>, _: JClass<'l
     if env.get_float_array_region(&samples, 0, &mut buf[..n]).is_err() {
         return;
     }
+    heard(&buf[..n]);
+}
+
+fn heard(samples: &[f32]) {
     let push = MIC.lock().unwrap().as_ref().map(|(push, _)| push.clone());
     if let Some(push) = push {
-        push(&buf[..n]);
+        push(samples);
     }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_openStream<'l>(_: JNIEnv<'l>, _: JClass<'l>) -> jlong {
+    aaudio::Stream::open(heard).map_or(0, |s| Box::into_raw(s) as jlong)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_streamed<'l>(_: JNIEnv<'l>, _: JClass<'l>, stream: jlong) -> jint {
+    // SAFETY: `MicService` only passes on what `openStream` gave it, and not after closing it.
+    unsafe { &*(stream as *const aaudio::Stream) }.heard()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_closeStream<'l>(_: JNIEnv<'l>, _: JClass<'l>, stream: jlong) {
+    // SAFETY: as above, and it closes each one once.
+    drop(unsafe { Box::from_raw(stream as *mut aaudio::Stream) });
 }
 
 #[unsafe(no_mangle)]

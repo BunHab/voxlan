@@ -32,6 +32,11 @@ object Phone {
 
     @JvmStatic private external fun attach(dir: String, name: String)
     @JvmStatic external fun audio(samples: FloatArray, len: Int)
+    /** Zero if there's no such thing on this phone. */
+    @JvmStatic external fun openStream(): Long
+    /** Counts up while sound comes in. Negative once the stream is dead. */
+    @JvmStatic external fun streamed(stream: Long): Int
+    @JvmStatic external fun closeStream(stream: Long)
     @JvmStatic external fun jpeg(frame: ByteArray)
     @JvmStatic external fun failed(camera: Boolean, why: String)
 

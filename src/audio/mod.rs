@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+pub mod aaudio;
 pub mod capture;
 pub mod check;
 #[cfg(target_os = "macos")]

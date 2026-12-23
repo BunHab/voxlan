@@ -27,7 +27,7 @@ import kotlin.system.exitProcess
 class MicService : Service() {
     @Volatile private var recording: Thread? = null
     private lateinit var wake: PowerManager.WakeLock
-    private lateinit var wifi: WifiManager.WifiLock
+    private var wifi = listOf<WifiManager.WifiLock>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -35,9 +35,11 @@ class MicService : Service() {
     override fun onCreate() {
         wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voxlan:mic")
         wake.setReferenceCounted(false)
-        // Without this Wi-Fi naps between packets, and the sound arrives in lumps.
-        wifi = applicationContext.getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "voxlan:mic")
-        wifi.setReferenceCounted(false)
+        // Without this Wi-Fi naps between packets, and the sound arrives in lumps. The second kind
+        // is better at it, but only counts while the app is on screen.
+        val modes = if (Build.VERSION.SDK_INT >= 29) listOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF, WifiManager.WIFI_MODE_FULL_LOW_LATENCY) else listOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+        val manager = applicationContext.getSystemService(WifiManager::class.java)
+        wifi = modes.map { manager.createWifiLock(it, "voxlan:mic").apply { setReferenceCounted(false) } }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -64,11 +66,11 @@ class MicService : Service() {
     fun listen(on: Boolean) {
         if (on && recording == null) {
             wake.acquire()
-            wifi.acquire()
-            thread(start = false, name = "voxlan-mic") { record() }.also { recording = it; it.start() }
+            wifi.forEach { it.acquire() }
+            thread(start = false, name = "voxlan-mic") { if (!stream()) record() }.also { recording = it; it.start() }
         } else if (!on) {
             recording = null
-            wifi.release()
+            wifi.forEach { it.release() }
             rest()
         }
         getSystemService(NotificationManager::class.java).notify(1, notification())
@@ -83,7 +85,7 @@ class MicService : Service() {
         recording = null
         if (current === this) current = null
         wake.release()
-        wifi.release()
+        wifi.forEach { it.release() }
     }
 
     /** Swiping the app away is quitting too. */
@@ -100,6 +102,34 @@ class MicService : Service() {
         stopSelf()
     }
 
+    /**
+     * The quick way in, straight from the audio hardware on most phones. False if this phone
+     * can't do it, or says it can and then goes quiet.
+     */
+    private fun stream(): Boolean {
+        while (recording === Thread.currentThread()) {
+            val stream = Phone.openStream()
+            if (stream == 0L) return false
+            try {
+                var last = 0
+                var stuck = 0
+                while (recording === Thread.currentThread()) {
+                    Thread.sleep(250)
+                    val heard = Phone.streamed(stream)
+                    // Closed because a headset came or went, so open the new one.
+                    if (heard < 0) break
+                    stuck = if (heard == last) stuck + 1 else 0
+                    if (stuck == 4) return false
+                    last = heard
+                }
+            } finally {
+                Phone.closeStream(stream)
+            }
+        }
+        return true
+    }
+
+    /** The way that works everywhere. */
     @SuppressLint("MissingPermission")
     private fun record() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -147,6 +177,6 @@ class MicService : Service() {
             private set
         private const val QUIT = "quit"
         private const val RATE = 48_000
-        private const val FRAME = 480
+        private const val FRAME = 240
     }
 }
