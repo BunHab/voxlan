@@ -158,7 +158,7 @@ mod scene {
     }
 
     pub fn receiving(phones: Vec<Phone>) -> ReceiveView {
-        let cable = Output { id: "bh".into(), name: "BlackHole 2ch".into(), cable: true };
+        let cable = Output { id: "vx".into(), name: "voxlan".into(), cable: true };
         let speakers = Output { id: "spk".into(), name: "MacBook Pro Speakers".into(), cable: false };
         ReceiveView {
             address: "192.168.1.20".into(),
@@ -200,6 +200,7 @@ const SCENES: &[Scene] = &[
     }),
     ("no-cable", |s| {
         let mut v = scene::receiving(vec![]);
+        v.can_add_mic = cfg!(target_os = "macos");
         v.outputs.pop();
         v.output = None;
         s.view = View::Receive(v);

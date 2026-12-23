@@ -218,6 +218,7 @@ fn output(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let line = |label: &'static str| row().w_full().items_center().gap(8.0).child(text(label).font(k.ty.body.clone()).color(k.c.text_base).grow(1.0));
     let advice = match &v.output {
+        _ if v.can_add_mic => quiet(k, "Add the voxlan microphone, and calls and recorders can use your phone. Your Mac asks for your password once."),
         Some(o) if o.cable => quiet(k, format!("In your call or recorder, choose “{}” as the microphone.", mic_name(&o.name))),
         Some(_) => quiet(k, "You'll hear the phone here, but other apps can't use it as a microphone."),
         None => quiet(k, format!("To use the phone as a microphone in other apps, install {CABLE}. It's free.")),
@@ -234,7 +235,16 @@ fn output(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
     if v.phones.iter().any(|p| p.live) {
         c = c.child(sound_check(v.check, k));
     }
-    if v.output.is_none() {
+    if v.can_add_mic {
+        c = c.child(
+            Button::new("Add microphone")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State| s.run(|e| e.add_mic()))
+                .build(k)
+                .key("add-mic")
+                .self_start(),
+        );
+    } else if v.output.is_none() {
         c = c.child(
             Button::new(format!("Get {CABLE}"))
                 .on_press(|_: &mut State, tx: &mut rune::Tx| {
@@ -261,8 +271,9 @@ fn sound_check(check: Check, k: &Kit) -> El {
     r
 }
 
-const CABLE: &str = if cfg!(target_os = "macos") { "BlackHole" } else { "VB-CABLE" };
-const CABLE_URL: &str = if cfg!(target_os = "macos") { "https://existential.audio/blackhole/" } else { "https://vb-audio.com/Cable/" };
+/// Windows only takes audio drivers signed by Microsoft, so there it's somebody else's.
+const CABLE: &str = "VB-CABLE";
+const CABLE_URL: &str = "https://vb-audio.com/Cable/";
 
 // ---- Sending ----
 

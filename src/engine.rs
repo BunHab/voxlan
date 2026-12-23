@@ -49,6 +49,8 @@ pub struct ReceiveView {
     pub gain_db: i32,
     pub camera_url: Option<String>,
     pub check: Check,
+    /// voxlan's own microphone could be added to this computer, but hasn't been.
+    pub can_add_mic: bool,
     pub trouble: Option<String>,
 }
 
@@ -100,6 +102,8 @@ struct Inner {
     gain: Gain,
     tape: Arc<Tape>,
     check: Mutex<Check>,
+    /// The list of audio devices is out of date.
+    stale: AtomicBool,
 }
 
 /// Wakes the engine's thread.
@@ -162,6 +166,7 @@ impl Engine {
                 visible: AtomicBool::new(true),
                 tape: Arc::default(),
                 check: Mutex::default(),
+                stale: AtomicBool::new(false),
             }),
             level: Live::new(0.0),
             glow: Live::new(glow(0.0)),
@@ -303,6 +308,31 @@ impl Engine {
             e.set_check(Check::Idle);
         });
     }
+
+    /// Asks for an administrator's password, then other apps can pick "voxlan" as their mic.
+    #[cfg(target_os = "macos")]
+    pub fn add_mic(&self) {
+        use crate::audio::driver;
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Relaxed) {
+            return;
+        }
+        let e = self.clone();
+        std::thread::spawn(move || {
+            *e.inner.trouble.lock().unwrap() = None;
+            match driver::install() {
+                Ok(true) => e.set_output(Some(driver::ID.into())),
+                Ok(false) => {}
+                Err(why) => e.inner.complain()(format!("Couldn't add the microphone: {why}.")),
+            }
+            BUSY.store(false, Relaxed);
+            e.inner.stale.store(true, Relaxed);
+            e.inner.bell.ring();
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn add_mic(&self) {}
 
     fn set_check(&self, check: Check) {
         *self.inner.check.lock().unwrap() = check;
@@ -532,7 +562,7 @@ impl Work {
         let settings = e.inner.store.get();
         // Asking the system is slow-ish. Devices don't come and go that often.
         let rested = self.outputs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(if self.live { 15 } else { 5 }));
-        let stale = rested && e.inner.visible.load(Relaxed) || self.outputs_at.is_none();
+        let stale = rested && e.inner.visible.load(Relaxed) || self.outputs_at.is_none() || e.inner.stale.swap(false, Relaxed);
         let lost = self.speaker.as_ref().is_some_and(Speaker::lost);
         let mut devices = None;
         if stale || lost || (self.live && self.speaker.is_none()) {
@@ -589,8 +619,21 @@ impl Work {
             gain_db: settings.gain_db,
             camera_url,
             check: *check,
+            can_add_mic: self.can_add_mic(),
             trouble,
         })
+    }
+}
+
+impl Work {
+    #[cfg(target_os = "macos")]
+    fn can_add_mic(&self) -> bool {
+        !self.outputs.iter().any(|o| o.id == crate::audio::driver::ID)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn can_add_mic(&self) -> bool {
+        false
     }
 }
 

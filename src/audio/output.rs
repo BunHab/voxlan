@@ -1,4 +1,5 @@
 //! Where the phone's voice comes out: normally a virtual cable that other apps see as a mic.
+//! On a Mac voxlan brings its own, see `driver`.
 
 use crate::link::RATE;
 use rune::{AudioOutput, AudioOutputDevice, AudioOutputSpec, AudioOutputState, SampleFormat};
