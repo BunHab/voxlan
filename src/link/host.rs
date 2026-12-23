@@ -1,0 +1,322 @@
+//! The receiving end: accepts phones, mixes their microphones and hands out camera frames.
+
+use super::discovery::Beacon;
+use super::secure::{self, Channel, HEADER, Me, Msg};
+use super::{FRAME, Notify, STREAM_PORT};
+use crate::audio::jitter::Jitter;
+use crate::store::Store;
+use std::io;
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// More phones than anyone owns, few enough that strangers can't pile up connections.
+const MAX_SOURCES: usize = 8;
+/// A 1080p JPEG is well under this.
+const MAX_JPEG: usize = 4 << 20;
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// One connected phone.
+pub struct Source {
+    pub session: u32,
+    pub key: [u8; 32],
+    pub name: String,
+    pub code: String,
+    channel: Channel,
+    jitter: Mutex<Jitter>,
+    ours: AtomicBool,
+    theirs: AtomicBool,
+    muted: AtomicBool,
+    peak: AtomicU32,
+}
+
+impl Source {
+    /// Both people said yes, now or at some earlier time.
+    pub fn live(&self) -> bool {
+        self.approved() && self.theirs.load(Relaxed)
+    }
+
+    pub fn approved(&self) -> bool {
+        self.ours.load(Relaxed)
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.load(Relaxed)
+    }
+
+    pub fn latency_ms(&self) -> f32 {
+        self.jitter.lock().unwrap().latency_ms()
+    }
+
+    /// Loudest sample since the last call, `0.0..=1.0`.
+    pub fn take_peak(&self) -> f32 {
+        self.peak.swap(0, Relaxed) as f32 / 32768.0
+    }
+}
+
+/// The newest camera frame, as the JPEG it arrived as.
+#[derive(Default)]
+pub struct Feed {
+    state: Mutex<FeedState>,
+    fresh: Condvar,
+}
+
+#[derive(Default)]
+struct FeedState {
+    /// First phone to turn its camera on keeps the feed until it turns it off.
+    owner: Option<u32>,
+    count: u64,
+    jpeg: Option<Arc<Vec<u8>>>,
+}
+
+impl Feed {
+    pub fn on(&self) -> bool {
+        self.state.lock().unwrap().owner.is_some()
+    }
+
+    /// Waits for a frame newer than `seen`.
+    pub fn next(&self, seen: u64, limit: Duration) -> Option<(u64, Arc<Vec<u8>>)> {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self.fresh.wait_timeout_while(s, limit, |s| s.count <= seen || s.jpeg.is_none()).unwrap();
+        (s.count > seen).then(|| s.jpeg.clone().map(|j| (s.count, j))).flatten()
+    }
+
+    /// Returns true when this frame started the feed.
+    fn put(&self, from: u32, jpeg: Vec<u8>) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let started = s.owner.is_none();
+        if *s.owner.get_or_insert(from) == from {
+            s.count += 1;
+            s.jpeg = Some(Arc::new(jpeg));
+            self.fresh.notify_all();
+        }
+        started
+    }
+
+    fn end(&self, from: u32) {
+        let mut s = self.state.lock().unwrap();
+        if s.owner == Some(from) {
+            s.owner = None;
+            s.jpeg = None;
+        }
+    }
+}
+
+struct Shared {
+    store: Store,
+    me: Me,
+    sources: Mutex<Vec<Arc<Source>>>,
+    feed: Arc<Feed>,
+    stop: AtomicBool,
+    notify: Notify,
+}
+
+pub struct Host {
+    shared: Arc<Shared>,
+    port: u16,
+    _beacon: Option<Beacon>,
+}
+
+impl Host {
+    pub fn start(store: Store, name: &str, discoverable: bool, notify: Notify) -> io::Result<Host> {
+        let (tcp, udp) = bind()?;
+        let port = tcp.local_addr()?.port();
+        let s = store.get();
+        let me = Me { secret: s.secret, public: s.public, name: name.to_owned() };
+        let beacon = discoverable.then(|| Beacon::start(&me.public, name, port));
+        let shared = Arc::new(Shared {
+            store,
+            me,
+            sources: Mutex::default(),
+            feed: Arc::default(),
+            stop: AtomicBool::new(false),
+            notify,
+        });
+        let s = shared.clone();
+        std::thread::Builder::new().name("voxlan-accept".into()).spawn(move || accept(&s, &tcp))?;
+        let s = shared.clone();
+        std::thread::Builder::new().name("voxlan-audio".into()).spawn(move || receive(&s, &udp))?;
+        Ok(Host { shared, port, _beacon: beacon })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn sources(&self) -> Vec<Arc<Source>> {
+        self.shared.sources.lock().unwrap().clone()
+    }
+
+    pub fn feed(&self) -> Arc<Feed> {
+        self.shared.feed.clone()
+    }
+
+    pub fn approve(&self, session: u32) {
+        if let Some(s) = self.sources().iter().find(|s| s.session == session) {
+            self.shared.store.trust(s.key, &s.name);
+            s.ours.store(true, Relaxed);
+            let _ = s.channel.send(&Msg::Accept);
+            (self.shared.notify)();
+        }
+    }
+
+    pub fn drop_source(&self, session: u32) {
+        if let Some(s) = self.sources().iter().find(|s| s.session == session) {
+            s.channel.close();
+        }
+    }
+
+    /// Something the audio output can pull from without holding on to the host.
+    pub fn mixer(&self) -> impl Fn(&mut [f32]) + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move |out| {
+            for s in shared.sources.lock().unwrap().iter().filter(|s| s.live()) {
+                s.jitter.lock().unwrap().mix(out);
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Relaxed);
+        for s in self.sources() {
+            s.channel.close();
+        }
+        // Both threads sit in a blocking call; poke them so they notice.
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        if let Ok(u) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+            let _ = u.send_to(&[], (Ipv4Addr::LOCALHOST, self.port));
+        }
+    }
+}
+
+/// TCP and UDP on the same number, so discovery only has to mention one.
+fn bind() -> io::Result<(TcpListener, UdpSocket)> {
+    let at = |port| {
+        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, tcp.local_addr()?.port()))?;
+        Ok((tcp, udp))
+    };
+    at(STREAM_PORT).or_else(|_: io::Error| at(0)).or_else(|_| at(0))
+}
+
+fn accept(shared: &Arc<Shared>, tcp: &TcpListener) {
+    // Handshakes in flight count too.
+    let busy = Arc::new(());
+    for stream in tcp.incoming() {
+        if shared.stop.load(Relaxed) {
+            return;
+        }
+        let Ok(stream) = stream else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        if Arc::strong_count(&busy) > MAX_SOURCES {
+            continue;
+        }
+        let (shared, busy) = (shared.clone(), busy.clone());
+        std::thread::spawn(move || {
+            let _busy = busy;
+            if let Err(e) = serve(&shared, stream) {
+                eprintln!("voxlan: a device left: {e}");
+            }
+        });
+    }
+}
+
+fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
+    let control = stream.try_clone()?;
+    let hs = secure::handshake(stream, &shared.me, false)?;
+    let known = shared.store.trusts(&hs.key);
+    let source = Arc::new(Source {
+        session: hs.session,
+        key: hs.key,
+        name: hs.name,
+        code: hs.code,
+        channel: hs.channel,
+        jitter: Mutex::default(),
+        ours: AtomicBool::new(known),
+        theirs: AtomicBool::new(false),
+        muted: AtomicBool::new(false),
+        peak: AtomicU32::new(0),
+    });
+    {
+        let mut all = shared.sources.lock().unwrap();
+        // A phone that changed networks comes back before its old connection times out.
+        for old in all.iter().filter(|s| s.key == source.key) {
+            old.channel.close();
+        }
+        all.push(source.clone());
+    }
+    (shared.notify)();
+    let result = listen(shared, &source, &control, known);
+    shared.sources.lock().unwrap().retain(|s| !Arc::ptr_eq(s, &source));
+    shared.feed.end(source.session);
+    source.channel.close();
+    (shared.notify)();
+    result
+}
+
+fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) -> io::Result<()> {
+    // The sender pings every two seconds, so six of silence means it's gone.
+    control.set_read_timeout(Some(Duration::from_secs(6)))?;
+    if known {
+        source.channel.send(&Msg::Accept)?;
+    }
+    let started = std::time::Instant::now();
+    let mut reader = source.channel.reader()?;
+    let mut jpeg = vec![];
+    loop {
+        match reader.next()? {
+            Msg::Accept => source.theirs.store(true, Relaxed),
+            Msg::Muted(m) => {
+                source.muted.store(m, Relaxed);
+                source.jitter.lock().unwrap().muted = m;
+            }
+            Msg::Video(last, part) if source.live() => {
+                if jpeg.len() + part.len() > MAX_JPEG {
+                    return Err(io::Error::other("camera frame too large"));
+                }
+                jpeg.extend(part);
+                if !last || !shared.feed.put(source.session, std::mem::take(&mut jpeg)) {
+                    continue;
+                }
+            }
+            Msg::Video(..) => continue,
+            Msg::VideoOff => {
+                jpeg.clear();
+                shared.feed.end(source.session);
+            }
+            Msg::Ping => {
+                source.channel.send(&Msg::Ping)?;
+                if !source.live() && started.elapsed() > PAIRING_TIMEOUT {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "nobody confirmed the code"));
+                }
+                continue;
+            }
+        }
+        (shared.notify)();
+    }
+}
+
+fn receive(shared: &Shared, udp: &UdpSocket) {
+    let mut buf = [0; 2048];
+    let mut pcm = [0; 2048];
+    while !shared.stop.load(Relaxed) {
+        let Ok((n, _)) = udp.recv_from(&mut buf) else { continue };
+        let Some((session, seq, sealed)) = secure::header(&buf[..n]) else { continue };
+        let source = shared.sources.lock().unwrap().iter().find(|s| s.session == session && s.live()).cloned();
+        let Some(source) = source else { continue };
+        if source.channel.open(seq, sealed, &mut pcm) != Some(FRAME * 2) {
+            continue;
+        }
+        let frame: [i16; FRAME] = std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]));
+        let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        source.peak.fetch_max(peak as u32, Relaxed);
+        source.jitter.lock().unwrap().push(seq, &frame);
+    }
+}
+
+const _: () = assert!(HEADER + FRAME * 2 + 16 < 1472, "audio must fit one unfragmented datagram");

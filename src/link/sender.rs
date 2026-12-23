@@ -1,0 +1,407 @@
+//! The sending end: finds a receiver, connects to it on its own, and keeps the line up.
+
+use super::discovery::{Found, look, short_id};
+use super::secure::{self, Channel, Me, Msg};
+use super::{FRAME, Notify};
+use crate::store::Store;
+use std::collections::HashSet;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phase {
+    Searching,
+    Connecting { name: String },
+    /// Compare codes. `ours` once this side has said yes.
+    Pairing { name: String, code: String, ours: bool },
+    Live { name: String },
+    /// Disconnected on purpose; stays that way until a receiver is picked.
+    Idle,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub phase: Phase,
+    pub nearby: Vec<Found>,
+    pub error: Option<String>,
+}
+
+enum Target {
+    Found(Found),
+    Address(SocketAddr),
+}
+
+struct Line {
+    session: u32,
+    channel: Channel,
+    udp: UdpSocket,
+    /// Next sequence number and samples waiting for a full frame.
+    pending: Mutex<(u32, Vec<i16>, Vec<u8>)>,
+    ours: AtomicBool,
+    theirs: AtomicBool,
+}
+
+impl Line {
+    fn live(&self) -> bool {
+        self.ours.load(Relaxed) && self.theirs.load(Relaxed)
+    }
+}
+
+struct Shared {
+    store: Store,
+    me: Me,
+    status: Mutex<Status>,
+    line: Mutex<Option<Arc<Line>>>,
+    /// What the user asked for, picked up by the worker.
+    wanted: Mutex<Option<Target>>,
+    wake: Condvar,
+    muted: AtomicBool,
+    camera: AtomicBool,
+    peak: AtomicU32,
+    stop: AtomicBool,
+    notify: Notify,
+}
+
+pub struct Sender(Arc<Shared>);
+
+impl Sender {
+    /// `discover` off leaves it to [`Sender::connect`].
+    pub fn start(store: Store, name: &str, discover: bool, notify: Notify) -> Sender {
+        let s = store.get();
+        let phase = if discover { Phase::Searching } else { Phase::Idle };
+        let shared = Arc::new(Shared {
+            store,
+            me: Me { secret: s.secret, public: s.public, name: name.to_owned() },
+            status: Mutex::new(Status { phase, nearby: vec![], error: None }),
+            line: Mutex::default(),
+            wanted: Mutex::default(),
+            wake: Condvar::new(),
+            muted: AtomicBool::new(false),
+            camera: AtomicBool::new(false),
+            peak: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            notify,
+        });
+        let s = shared.clone();
+        std::thread::Builder::new().name("voxlan-link".into()).spawn(move || s.run(discover)).expect("thread");
+        Sender(shared)
+    }
+
+    pub fn status(&self) -> Status {
+        self.0.status.lock().unwrap().clone()
+    }
+
+    pub fn pick(&self, id: [u8; 8]) {
+        let found = self.0.status.lock().unwrap().nearby.iter().find(|f| f.id == id).cloned();
+        if let Some(f) = found {
+            self.want(Target::Found(f));
+        }
+    }
+
+    pub fn connect(&self, addr: SocketAddr) {
+        self.want(Target::Address(addr));
+    }
+
+    fn want(&self, t: Target) {
+        *self.0.wanted.lock().unwrap() = Some(t);
+        self.0.hang_up();
+        self.0.wake.notify_all();
+    }
+
+    /// The codes match.
+    pub fn approve(&self) {
+        let Some(line) = self.0.line.lock().unwrap().clone() else { return };
+        self.0.set(|s| {
+            if let Phase::Pairing { ours, .. } = &mut s.phase {
+                *ours = true;
+            }
+        });
+        // The worker owns the name and key, and checks this after every message.
+        line.ours.store(true, Relaxed);
+        let _ = line.channel.send(&Msg::Accept);
+        let _ = line.channel.send(&Msg::Ping);
+    }
+
+    pub fn disconnect(&self) {
+        self.0.set(|s| s.phase = Phase::Idle);
+        self.0.hang_up();
+    }
+
+    /// Back to finding a receiver on its own after [`Sender::disconnect`].
+    pub fn resume(&self) {
+        self.0.set(|s| s.phase = Phase::Searching);
+        self.0.wake.notify_all();
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.0.muted.store(muted, Relaxed);
+        self.0.tell(&Msg::Muted(muted));
+    }
+
+    pub fn camera_off(&self) {
+        self.0.camera.store(false, Relaxed);
+        self.0.tell(&Msg::VideoOff);
+    }
+
+    pub fn camera_on(&self) {
+        self.0.camera.store(true, Relaxed);
+    }
+
+    /// Mono, 48 kHz, any length. Called straight from the capture thread.
+    pub fn push_audio(&self, samples: &[f32]) {
+        let Some(line) = self.0.live_line() else { return };
+        if self.0.muted.load(Relaxed) {
+            line.pending.lock().unwrap().1.clear();
+            return;
+        }
+        let mut p = line.pending.lock().unwrap();
+        let (seq, pcm, packet) = &mut *p;
+        let mut peak = 0;
+        for s in samples {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            peak = peak.max(v.unsigned_abs());
+            pcm.push(v);
+            if pcm.len() == FRAME {
+                let mut bytes = [0; FRAME * 2];
+                for (b, v) in bytes.chunks_exact_mut(2).zip(&*pcm) {
+                    b.copy_from_slice(&v.to_le_bytes());
+                }
+                if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
+                    let _ = line.udp.send(packet);
+                }
+                *seq += 1;
+                pcm.clear();
+            }
+        }
+        self.0.peak.fetch_max(peak as u32, Relaxed);
+    }
+
+    /// Blocks while the network is behind, so callers should drop frames meanwhile.
+    pub fn push_jpeg(&self, jpeg: &[u8]) {
+        if self.0.camera.load(Relaxed)
+            && let Some(line) = self.0.live_line()
+        {
+            let _ = line.channel.send_jpeg(jpeg);
+        }
+    }
+
+    pub fn take_peak(&self) -> f32 {
+        self.0.peak.swap(0, Relaxed) as f32 / 32768.0
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Relaxed);
+        self.0.hang_up();
+        self.0.wake.notify_all();
+    }
+}
+
+impl Shared {
+    fn set(&self, f: impl FnOnce(&mut Status)) {
+        let mut s = self.status.lock().unwrap();
+        let before = s.clone();
+        f(&mut s);
+        let changed = *s != before;
+        drop(s);
+        if changed {
+            (self.notify)();
+        }
+    }
+
+    fn live_line(&self) -> Option<Arc<Line>> {
+        self.line.lock().unwrap().clone().filter(|l| l.live())
+    }
+
+    fn tell(&self, m: &Msg) {
+        if let Some(l) = self.live_line() {
+            let _ = l.channel.send(m);
+        }
+    }
+
+    fn hang_up(&self) {
+        if let Some(l) = &*self.line.lock().unwrap() {
+            l.channel.close();
+        }
+    }
+
+    fn run(&self, discover: bool) {
+        // Receivers that turned us down, so we don't keep ringing their bell.
+        let mut refused: HashSet<[u8; 8]> = HashSet::new();
+        let mut quiet_rounds = 0;
+        while !self.stop.load(Relaxed) {
+            let picked = self.wanted.lock().unwrap().take();
+            let asked = picked.is_some();
+            let target = picked.or_else(|| {
+                let idle = self.status.lock().unwrap().phase == Phase::Idle;
+                if !discover || idle {
+                    return None;
+                }
+                self.set(|s| s.phase = Phase::Searching);
+                let nearby = look(short_id(&self.me.public));
+                self.set(|s| s.nearby = nearby.clone());
+                self.choose(nearby, &refused).map(Target::Found)
+            });
+            let Some(target) = target else {
+                // Look often at first, then settle down to spare the battery.
+                quiet_rounds += 1;
+                let nap = if quiet_rounds < 15 { 1 } else { 5 };
+                self.nap(Duration::from_secs(nap));
+                continue;
+            };
+            quiet_rounds = 0;
+            let id = match &target {
+                Target::Found(f) => Some(f.id),
+                Target::Address(_) => None,
+            };
+            if asked && let Some(id) = &id {
+                refused.remove(id);
+            }
+            let mut was_live = false;
+            let result = self.call(target, &mut was_live);
+            *self.line.lock().unwrap() = None;
+            if let Err(e) = result
+                && !was_live
+            {
+                refused.extend(id);
+                self.set(|s| {
+                    // Hanging up on purpose isn't an error, and picking someone else isn't either.
+                    if s.phase != Phase::Idle && self.wanted.lock().unwrap().is_none() {
+                        s.error = Some(explain(&e, &s.phase));
+                    }
+                });
+            }
+            self.set(|s| {
+                if s.phase != Phase::Idle {
+                    s.phase = if discover { Phase::Searching } else { Phase::Idle };
+                }
+            });
+        }
+    }
+
+    /// Someone we know first; otherwise the only one around, to offer pairing.
+    fn choose(&self, nearby: Vec<Found>, refused: &HashSet<[u8; 8]>) -> Option<Found> {
+        let trusted = self.store.get().trusted;
+        let known = |f: &Found| trusted.iter().rev().any(|t| short_id(&t.key) == f.id);
+        if let Some(f) = nearby.iter().find(|f| known(f)) {
+            return Some(f.clone());
+        }
+        match &nearby[..] {
+            [only] if !refused.contains(&only.id) => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    fn nap(&self, d: Duration) {
+        let w = self.wanted.lock().unwrap();
+        let _ = self.wake.wait_timeout_while(w, d, |w| w.is_none() && !self.stop.load(Relaxed));
+    }
+
+    /// One whole connection, from dialling to hanging up.
+    fn call(&self, target: Target, was_live: &mut bool) -> io::Result<()> {
+        let (name, addrs) = match target {
+            Target::Found(f) => (f.name, f.addrs),
+            Target::Address(a) => (a.ip().to_string(), vec![a]),
+        };
+        self.set(|s| {
+            s.phase = Phase::Connecting { name };
+            s.error = None;
+        });
+        let stream = dial(&addrs)?;
+        let peer = stream.peer_addr()?;
+        let control = stream.try_clone()?;
+        let hs = secure::handshake(stream, &self.me, true)?;
+        let known = self.store.trusts(&hs.key);
+        let any: std::net::IpAddr = if peer.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        let udp = UdpSocket::bind((any, 0))?;
+        udp.connect(peer)?;
+        let line = Arc::new(Line {
+            session: hs.session,
+            channel: hs.channel,
+            udp,
+            pending: Mutex::new((0, Vec::with_capacity(FRAME), vec![])),
+            ours: AtomicBool::new(known),
+            theirs: AtomicBool::new(false),
+        });
+        {
+            let mut slot = self.line.lock().unwrap();
+            // Asked to stop or go elsewhere while we were dialling.
+            if self.stop.load(Relaxed) || self.wanted.lock().unwrap().is_some() || self.status.lock().unwrap().phase == Phase::Idle {
+                return Ok(());
+            }
+            *slot = Some(line.clone());
+        }
+        if known {
+            line.channel.send(&Msg::Accept)?;
+        } else {
+            let (name, code) = (hs.name.clone(), hs.code);
+            self.set(|s| s.phase = Phase::Pairing { name, code, ours: false });
+        }
+        control.set_read_timeout(Some(Duration::from_secs(6)))?;
+
+        let pinger = line.clone();
+        std::thread::spawn(move || {
+            while pinger.channel.send(&Msg::Ping).is_ok() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+
+        let result = self.listen(&line, &hs.key, &hs.name, known, was_live);
+        line.channel.close();
+        result
+    }
+
+    fn listen(&self, line: &Line, key: &[u8; 32], name: &str, known: bool, was_live: &mut bool) -> io::Result<()> {
+        let mut reader = line.channel.reader()?;
+        let mut saved = known;
+        loop {
+            if reader.next()? == Msg::Accept {
+                line.theirs.store(true, Relaxed);
+            }
+            if !saved && line.ours.load(Relaxed) {
+                saved = true;
+                self.store.trust(*key, name);
+            }
+            if line.live() && !*was_live {
+                *was_live = true;
+                line.channel.send(&Msg::Muted(self.muted.load(Relaxed)))?;
+                self.set(|s| {
+                    if s.phase != Phase::Idle {
+                        s.phase = Phase::Live { name: name.to_owned() };
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn dial(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    let start = Instant::now();
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+    for a in addrs {
+        match TcpStream::connect_timeout(a, Duration::from_millis(1500)) {
+            Ok(s) => {
+                // A deep send queue would only make the camera lag.
+                let _ = socket2::SockRef::from(&s).set_send_buffer_size(256 * 1024);
+                return Ok(s);
+            }
+            Err(e) => last = e,
+        }
+        if start.elapsed() > Duration::from_secs(6) {
+            break;
+        }
+    }
+    Err(last)
+}
+
+fn explain(e: &io::Error, during: &Phase) -> String {
+    match (e.kind(), during) {
+        (_, Phase::Pairing { name, .. }) => format!("{name} didn't confirm the code."),
+        (io::ErrorKind::InvalidData, _) => "That device speaks a different version of voxlan.".into(),
+        _ => "Couldn't connect. Are both devices on the same network, and is a firewall in the way?".into(),
+    }
+}

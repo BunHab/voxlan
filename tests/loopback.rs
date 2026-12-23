@@ -1,0 +1,120 @@
+//! A sender and a receiver on one machine, over real sockets.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use voxlan::link::host::Host;
+use voxlan::link::sender::{Phase, Sender};
+use voxlan::link::{FRAME, Notify, RATE};
+use voxlan::store::Store;
+
+fn quiet() -> Notify {
+    Arc::new(|| {})
+}
+
+fn wait(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(8), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn host(store: &Store) -> (Host, SocketAddr) {
+    let h = Host::start(store.clone(), "desk", false, quiet()).unwrap();
+    let addr = (Ipv4Addr::LOCALHOST, h.port()).into();
+    (h, addr)
+}
+
+fn pair(h: &Host, s: &Sender) {
+    wait("pairing", || matches!(s.status().phase, Phase::Pairing { .. }) && h.sources().len() == 1);
+    let Phase::Pairing { code, name, .. } = s.status().phase else { unreachable!() };
+    assert_eq!(name, "desk");
+    assert_eq!(code, h.sources()[0].code);
+    s.approve();
+    h.approve(h.sources()[0].session);
+    wait("live", || matches!(s.status().phase, Phase::Live { .. }) && h.sources()[0].live());
+}
+
+/// Feeds a tone in real time while pulling the mix, and returns what came out.
+fn talk(h: &Host, s: &Sender, ms: usize) -> Vec<f32> {
+    let mix = h.mixer();
+    let mut out = vec![];
+    let start = Instant::now();
+    for block in 0..ms / 10 {
+        let tone: Vec<f32> = (0..FRAME)
+            .map(|i| ((block * FRAME + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        s.push_audio(&tone);
+        let mut buf = [0.0; FRAME];
+        mix(&mut buf);
+        out.extend(buf);
+        std::thread::sleep((start + Duration::from_millis(10 * (block as u64 + 1))).saturating_duration_since(Instant::now()));
+    }
+    out
+}
+
+fn rms(pcm: &[f32]) -> f32 {
+    (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+}
+
+#[test]
+fn a_stranger_stays_silent_until_both_sides_agree() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    wait("pairing", || matches!(s.status().phase, Phase::Pairing { .. }));
+    s.approve();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rms(&talk(&h, &s, 200)) == 0.0);
+    h.approve(h.sources()[0].session);
+    wait("live", || matches!(s.status().phase, Phase::Live { .. }));
+    let heard = talk(&h, &s, 1000);
+    assert!((rms(&heard[RATE as usize / 2..]) - 0.354).abs() < 0.02);
+}
+
+#[test]
+fn known_devices_connect_without_asking() {
+    let (desk, phone) = (Store::in_memory(), Store::in_memory());
+    {
+        let (h, addr) = host(&desk);
+        let s = Sender::start(phone.clone(), "phone", false, quiet());
+        s.connect(addr);
+        pair(&h, &s);
+    }
+    let (h, addr) = host(&desk);
+    let s = Sender::start(phone, "phone", false, quiet());
+    s.connect(addr);
+    wait("live", || matches!(s.status().phase, Phase::Live { .. }) && h.sources().iter().any(|s| s.live()));
+    assert!(rms(&talk(&h, &s, 600)[RATE as usize / 3..]) > 0.3);
+}
+
+#[test]
+fn turning_a_phone_down_ends_the_call() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    wait("pairing", || h.sources().len() == 1);
+    h.drop_source(h.sources()[0].session);
+    wait("goodbye", || h.sources().is_empty() && s.status().error.is_some());
+}
+
+#[test]
+fn mute_and_camera_state_get_across() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    s.set_muted(true);
+    wait("mute", || h.sources()[0].muted());
+    assert_eq!(rms(&talk(&h, &s, 200)), 0.0);
+
+    let jpeg = vec![7u8; 150_000];
+    s.push_jpeg(&jpeg);
+    s.camera_on();
+    s.push_jpeg(&jpeg);
+    let (n, got) = h.feed().next(0, Duration::from_secs(3)).expect("frame");
+    assert_eq!((n, &*got), (1, &jpeg));
+    s.camera_off();
+    wait("camera off", || !h.feed().on());
+}

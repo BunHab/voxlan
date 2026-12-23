@@ -6,7 +6,9 @@
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod bonjour;
 pub mod discovery;
+pub mod host;
 pub mod secure;
+pub mod sender;
 
 /// 10 ms at 48 kHz. As 16-bit PCM it fits one datagram, so there is no codec to run.
 pub const FRAME: usize = 480;
