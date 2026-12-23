@@ -14,7 +14,16 @@ type ResolveReply = extern "C" fn(Ref, u32, u32, i32, *const c_char, *const c_ch
 unsafe extern "C" {
     fn DNSServiceBrowse(r: *mut Ref, flags: u32, iface: u32, kind: *const c_char, domain: *const c_char, cb: BrowseReply, ctx: *mut c_void) -> i32;
     #[allow(clippy::too_many_arguments)]
-    fn DNSServiceResolve(r: *mut Ref, flags: u32, iface: u32, name: *const c_char, kind: *const c_char, domain: *const c_char, cb: ResolveReply, ctx: *mut c_void) -> i32;
+    fn DNSServiceResolve(
+        r: *mut Ref,
+        flags: u32,
+        iface: u32,
+        name: *const c_char,
+        kind: *const c_char,
+        domain: *const c_char,
+        cb: ResolveReply,
+        ctx: *mut c_void,
+    ) -> i32;
     fn DNSServiceRefSockFD(r: Ref) -> c_int;
     fn DNSServiceProcessResult(r: Ref) -> i32;
     fn DNSServiceRefDeallocate(r: Ref);
@@ -81,11 +90,8 @@ extern "C" fn on_resolve(_: Ref, _: u32, _: u32, err: i32, _: *const c_char, hos
     // SAFETY: as above; `txt` holds `txt_len` bytes.
     unsafe {
         let txt = if txt_len == 0 { &[][..] } else { std::slice::from_raw_parts(txt, txt_len as usize) };
-        *ctx.cast::<Option<Resolved>>() = Some(Resolved {
-            host: CStr::from_ptr(host).to_string_lossy().into_owned(),
-            port: u16::from_be(port),
-            id: id_from_txt(txt),
-        });
+        *ctx.cast::<Option<Resolved>>() =
+            Some(Resolved { host: CStr::from_ptr(host).to_string_lossy().into_owned(), port: u16::from_be(port), id: id_from_txt(txt) });
     }
 }
 
@@ -105,9 +111,7 @@ pub fn browse(limit: Duration) -> Vec<Found> {
     let mut services: Vec<Service> = vec![];
     let mut raw = std::ptr::null_mut();
     // SAFETY: `services` outlives the query, which only calls back from `pump` below.
-    let err = unsafe {
-        DNSServiceBrowse(&mut raw, 0, 0, c"_voxlan._udp".as_ptr(), std::ptr::null(), on_browse, (&raw mut services).cast())
-    };
+    let err = unsafe { DNSServiceBrowse(&mut raw, 0, 0, c"_voxlan._udp".as_ptr(), std::ptr::null(), on_browse, (&raw mut services).cast()) };
     if err != 0 {
         return vec![];
     }
@@ -118,9 +122,7 @@ pub fn browse(limit: Duration) -> Vec<Found> {
         let mut answer: Option<Resolved> = None;
         let mut raw = std::ptr::null_mut();
         // SAFETY: as above, with `answer` as the context.
-        let err = unsafe {
-            DNSServiceResolve(&mut raw, 0, s.iface, s.name.as_ptr(), s.kind.as_ptr(), s.domain.as_ptr(), on_resolve, (&raw mut answer).cast())
-        };
+        let err = unsafe { DNSServiceResolve(&mut raw, 0, s.iface, s.name.as_ptr(), s.kind.as_ptr(), s.domain.as_ptr(), on_resolve, (&raw mut answer).cast()) };
         if err != 0 {
             continue;
         }

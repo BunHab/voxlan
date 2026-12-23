@@ -449,7 +449,7 @@ impl Work {
         #[cfg(target_os = "android")]
         {
             let company = self.live || matches!(status.phase, Phase::Pairing { .. });
-            let quit_in = Some(patience).filter(|_| !company).flatten();
+            let quit_in = if company { None } else { patience };
             if self.quit_in != Some(quit_in) {
                 self.quit_in = Some(quit_in);
                 crate::android::quit_in(quit_in);
@@ -676,13 +676,7 @@ fn preview(e: &Engine, feed: &Feed, on: &AtomicBool) {
 fn decode(jpeg: &[u8]) -> Option<ByteFrame> {
     let limits = rune_jpeg::DecodeLimits { max_width: 4096, max_height: 4096, ..Default::default() };
     let d = rune_jpeg::decode_rgba8(jpeg, limits).ok()?;
-    Some(ByteFrame {
-        width: d.info.width,
-        height: d.info.height,
-        format: Format::Rgbx,
-        color: Default::default(),
-        planes: [d.pixels, vec![]],
-    })
+    Some(ByteFrame { width: d.info.width, height: d.info.height, format: Format::Rgbx, color: Default::default(), planes: [d.pixels, vec![]] })
 }
 
 /// The rings start out hidden behind the button.

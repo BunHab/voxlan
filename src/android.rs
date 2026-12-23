@@ -110,11 +110,8 @@ extern "system" fn Java_app_voxlan_Phone_jpeg<'l>(env: JNIEnv<'l>, _: JClass<'l>
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_voxlan_Phone_failed<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, camera: jboolean, why: JString<'l>) {
     let Ok(why) = env.get_string(&why).map(String::from) else { return };
-    let fail = if camera != 0 {
-        CAMERA.lock().unwrap().as_ref().map(|(_, fail)| fail.clone())
-    } else {
-        MIC.lock().unwrap().as_ref().map(|(_, fail)| fail.clone())
-    };
+    let fail =
+        if camera != 0 { CAMERA.lock().unwrap().as_ref().map(|(_, fail)| fail.clone()) } else { MIC.lock().unwrap().as_ref().map(|(_, fail)| fail.clone()) };
     if let Some(fail) = fail {
         fail(why);
     }

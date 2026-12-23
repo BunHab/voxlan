@@ -45,9 +45,7 @@ fn hear(mix: impl Fn(&mut [f32]), s: &Sender, ms: usize) -> Vec<f32> {
     let mut out = vec![];
     let start = Instant::now();
     for block in 0..ms / FRAME_MS as usize {
-        let tone: Vec<f32> = (0..FRAME)
-            .map(|i| ((block * FRAME + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
-            .collect();
+        let tone: Vec<f32> = (0..FRAME).map(|i| ((block * FRAME + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5).collect();
         s.push_audio(&tone);
         let mut buf = [0.0; FRAME];
         mix(&mut buf);

@@ -89,7 +89,7 @@ fn render(stereo: &mut [f32], gain: f32, mix: &impl Fn(&mut [f32])) -> usize {
         mono.clear();
         mono.resize(stereo.len() / 2, 0.0);
         mix(mono);
-        for (lr, m) in stereo.chunks_exact_mut(2).zip(&*mono) {
+        for (lr, m) in stereo.as_chunks_mut::<2>().0.iter_mut().zip(&*mono) {
             lr.fill(soften(m * gain));
         }
         mono.len()

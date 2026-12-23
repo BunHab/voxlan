@@ -4,7 +4,9 @@ use crate::camera;
 use crate::engine::{Engine, Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
 use crate::link::sender::Phase;
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, TextInput,
+};
 
 static MARK: Icon = Icon {
     name: "mark",
@@ -26,11 +28,8 @@ static SETTINGS: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M4 8h7M17 8h3M4 16h3M13 16h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="14" cy="8" r="2.6" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="10" cy="16" r="2.6" stroke="currentColor" stroke-width="1.8" fill="none"/>"#,
 };
-static CLOSE: Icon = Icon {
-    name: "close",
-    view: 24.0,
-    body: r#"<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"#,
-};
+static CLOSE: Icon =
+    Icon { name: "close", view: 24.0, body: r#"<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"# };
 
 fn kit(dark: bool) -> Kit {
     let c = Color::srgb;
@@ -95,7 +94,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn quiet(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(k.ty.body.clone()).color(k.c.text_muted).wrap()
+    text(s.into()).font(k.ty.body).color(k.c.text_muted).wrap()
+}
+
+/// Monospaced digits; used for latency and gain readouts so the layout doesn't jitter.
+fn tabular(k: &Kit) -> TextStyle {
+    k.ty.body.features("'tnum' 1")
 }
 
 fn trouble(k: &Kit, why: &Option<String>) -> Option<El> {
@@ -203,12 +207,7 @@ fn live_phone(p: &Phone, k: &Kit) -> El {
         Phone { latency_ms: 0, .. } => "Connected".to_owned(),
         _ => format!("Live, {} ms behind", p.latency_ms),
     };
-    col()
-        .key(format!("phone-{}", p.session))
-        .items_center()
-        .gap(4.0)
-        .child(title(k, p.name.clone()))
-        .child(text(state).font(k.ty.body.clone().features("'tnum' 1")).color(k.c.text_muted))
+    col().key(format!("phone-{}", p.session)).items_center().gap(4.0).child(title(k, p.name.clone())).child(text(state).font(tabular(k)).color(k.c.text_muted))
 }
 
 fn picture(s: &State, url: &str, k: &Kit) -> El {
@@ -255,7 +254,7 @@ fn decibels(db: i32, size: ControlSize, nudge: fn(&Engine, i32), k: &Kit) -> El 
         .items_center()
         .gap(12.0)
         .child(step("−", "Quieter", -3))
-        .child(text(now).font(k.ty.body.clone().features("'tnum' 1")).color(k.c.text_muted).w(52.0).align(Align::Center))
+        .child(text(now).font(tabular(k)).color(k.c.text_muted).w(52.0).align(Align::Center))
         .child(step("+", "Louder", 3))
 }
 
@@ -263,7 +262,7 @@ fn decibels(db: i32, size: ControlSize, nudge: fn(&Engine, i32), k: &Kit) -> El 
 
 fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let line = |label: String| {
-        row().w_full().min_h(52.0).items_center().gap(12.0).child(text(label).font(k.ty.body.clone()).color(k.c.text_base).truncate().grow(1.0).shrink())
+        row().w_full().min_h(52.0).items_center().gap(12.0).child(text(label).font(k.ty.body).color(k.c.text_base).truncate().grow(1.0).shrink())
     };
     let roles = SegmentedControl::new(&["Send", "Receive"], Some(matches!(s.view, View::Receive(_)) as usize))
         .label("What this device does")
@@ -308,7 +307,7 @@ fn patience(now: u32, k: &Kit) -> El {
         .width(None)
         .on_pick(|s: &mut State, i, _| s.run(|e| e.set_patience(CHOICES[i])))
         .build(k);
-    let label = text("Close without a computer after").font(k.ty.body.clone()).color(k.c.text_base);
+    let label = text("Close without a computer after").font(k.ty.body).color(k.c.text_base);
     col().w_full().pt(14.0).gap(12.0).child(label).child(pick)
 }
 
@@ -340,9 +339,15 @@ fn send(s: &State, v: &SendView, k: &Kit) -> El {
             })
         }
         Phase::Idle => page
-            .child(stage().child(disc(s, k, false, &MIC_OFF)).child(title(k, "Not connected")).child(
-                Button::new("Connect").variant(ButtonVariant::Contrast).control_size(ControlSize::ExtraLarge).on_press(|s: &mut State| s.run(|e| e.search())).build(k),
-            ))
+            .child(
+                stage().child(disc(s, k, false, &MIC_OFF)).child(title(k, "Not connected")).child(
+                    Button::new("Connect")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::ExtraLarge)
+                        .on_press(|s: &mut State| s.run(|e| e.search()))
+                        .build(k),
+                ),
+            )
             .child(by_address(s, k)),
         Phase::Searching if v.status.nearby.is_empty() => page
             .child(
@@ -353,7 +358,8 @@ fn send(s: &State, v: &SendView, k: &Kit) -> El {
             )
             .child(by_address(s, k)),
         Phase::Searching => {
-            let mut list = col().w_full().grow(1.0).min_h(0.0).gap(8.0).px(2.0).key("nearby").scroll(ScrollSpec::default()).child(title(k, "Connect to").self_start());
+            let mut list =
+                col().w_full().grow(1.0).min_h(0.0).gap(8.0).px(2.0).key("nearby").scroll(ScrollSpec::default()).child(title(k, "Connect to").self_start());
             for f in &v.status.nearby {
                 let id = f.id;
                 list = list.child(
@@ -391,32 +397,28 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
         );
         if let (Some(front), true) = (cam, camera::HAS_TWO) {
             controls = controls.child(
-                Button::new("Flip").control_size(ControlSize::ExtraLarge).on_press(move |s: &mut State| s.run(|e| e.set_camera(Some(!front)))).build(k).key("flip"),
+                Button::new("Flip")
+                    .control_size(ControlSize::ExtraLarge)
+                    .on_press(move |s: &mut State| s.run(|e| e.set_camera(Some(!front))))
+                    .build(k)
+                    .key("flip"),
             );
         }
     }
     controls = controls.child(
-        Button::new("Disconnect").variant(ButtonVariant::Ghost).control_size(ControlSize::ExtraLarge).on_press(|s: &mut State| s.run(|e| e.disconnect())).build(k),
+        Button::new("Disconnect")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::ExtraLarge)
+            .on_press(|s: &mut State| s.run(|e| e.disconnect()))
+            .build(k),
     );
     col()
         .w_full()
         .grow(1.0)
         .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .center()
-                .gap(20.0)
-                .child(button)
-                .child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state)))
-                .child(
-                    col()
-                        .items_center()
-                        .gap(8.0)
-                        .child(quiet(k, "Mic boost"))
-                        .child(decibels(v.boost_db, ControlSize::ExtraLarge, |e, by| e.nudge_boost(by), k)),
-                ),
-        )
+        .child(col().grow(1.0).center().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(
+            col().items_center().gap(8.0).child(quiet(k, "Mic boost")).child(decibels(v.boost_db, ControlSize::ExtraLarge, |e, by| e.nudge_boost(by), k)),
+        ))
         .child(controls)
 }
 

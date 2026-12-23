@@ -177,7 +177,7 @@ fn watch_rotation() {
 fn follow_rotation(connection: &AVCaptureConnection) {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static FRAMES: AtomicU32 = AtomicU32::new(0);
-    if FRAMES.fetch_add(1, Relaxed) % 15 == 0 {
+    if FRAMES.fetch_add(1, Relaxed).is_multiple_of(15) {
         watch_rotation();
     }
     let want = AVCaptureVideoOrientation(HELD.load(Relaxed));

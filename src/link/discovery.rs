@@ -90,8 +90,7 @@ fn answer_probes(s: &UdpSocket, reply: &[u8], stop: &AtomicBool) {
 fn announce(key: &[u8; 32], name: &str, port: u16) -> mdns_sd::Result<mdns_sd::ServiceDaemon> {
     let id = format!("{:016x}", u64::from_be_bytes(short_id(key)));
     let daemon = mdns_sd::ServiceDaemon::new()?;
-    let info = mdns_sd::ServiceInfo::new("_voxlan._udp.local.", name, &format!("voxlan-{id}.local."), "", port, &[("id", id.as_str())][..])?
-        .enable_addr_auto();
+    let info = mdns_sd::ServiceInfo::new("_voxlan._udp.local.", name, &format!("voxlan-{id}.local."), "", port, &[("id", id.as_str())][..])?.enable_addr_auto();
     daemon.register(info)?;
     Ok(daemon)
 }
@@ -110,6 +109,7 @@ fn broadcasts() -> Vec<Ipv4Addr> {
     to
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))] // iPhones look over Bonjour instead.
 fn probe(limit: Duration) -> io::Result<Vec<Found>> {
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     s.set_broadcast(true)?;
@@ -189,9 +189,7 @@ mod tests {
     fn bonjour_sees_the_mdns_announcement() {
         let key = crate::link::secure::keypair().1;
         let _b = Beacon::start(&key, "desk over bonjour", 5556);
-        let found = (0..5)
-            .find_map(|_| crate::link::bonjour::browse(Duration::from_secs(1)).into_iter().find(|f| f.id == short_id(&key)))
-            .expect("found");
+        let found = (0..5).find_map(|_| crate::link::bonjour::browse(Duration::from_secs(1)).into_iter().find(|f| f.id == short_id(&key))).expect("found");
         assert_eq!(found.name, "desk over bonjour");
         assert!(found.addrs.iter().any(|a| a.port() == 5556));
     }

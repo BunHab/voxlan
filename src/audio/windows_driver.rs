@@ -127,7 +127,7 @@ unsafe fn is_there() -> Result<bool> {
             }
             let mut ids = [0u8; 1024];
             if SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_HARDWAREID, None, Some(&mut ids), None).is_ok() {
-                let ids: Vec<u16> = ids.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                let ids: Vec<u16> = ids.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
                 found |= ids.split(|c| *c == 0).any(|id| String::from_utf16_lossy(id).eq_ignore_ascii_case(HARDWARE));
             }
         }

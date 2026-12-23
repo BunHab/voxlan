@@ -215,9 +215,8 @@ mod tests {
     /// Plays `secs` through the buffer. `clock` is how fast the sender's clock runs, `deliver`
     /// says when (in ms after capture) each packet shows up, or `None` for lost.
     fn run(secs: usize, clock: f64, deliver: impl Fn(u32) -> Option<f64>) -> (Jitter, Vec<f32>) {
-        let mut packets: Vec<(f64, u32)> = (0..(secs * PER_SEC) as u32)
-            .filter_map(|s| deliver(s).map(|late| ((s + 1) as f64 * FRAME_MS as f64 / clock + late, s)))
-            .collect();
+        let mut packets: Vec<(f64, u32)> =
+            (0..(secs * PER_SEC) as u32).filter_map(|s| deliver(s).map(|late| ((s + 1) as f64 * FRAME_MS as f64 / clock + late, s))).collect();
         packets.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut j = Jitter::default();
         let mut out = vec![];

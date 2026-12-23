@@ -18,10 +18,10 @@ fn main() {
     });
     let start = Instant::now();
     let mut last = None;
-    for block in 0u64.. {
-        let tone: Vec<f32> = (0..FRAME as u64)
-            .map(|i| ((block * FRAME as u64 + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.25)
-            .collect();
+    let mut block = 0u64;
+    loop {
+        let tone: Vec<f32> =
+            (0..FRAME as u64).map(|i| ((block * FRAME as u64 + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.25).collect();
         phone.push_audio(&tone);
         let phase = phone.status().phase;
         if last.as_ref() != Some(&phase) {
@@ -31,6 +31,7 @@ fn main() {
             }
             last = Some(phase);
         }
-        std::thread::sleep((start + Duration::from_millis(FRAME_MS * (block + 1))).saturating_duration_since(Instant::now()));
+        block += 1;
+        std::thread::sleep((start + Duration::from_millis(FRAME_MS * block)).saturating_duration_since(Instant::now()));
     }
 }

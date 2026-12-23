@@ -219,7 +219,7 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    pub fn next(&mut self) -> io::Result<Msg> {
+    pub fn read(&mut self) -> io::Result<Msg> {
         let sealed = read_frame(&mut self.stream)?;
         let mut plain = vec![0; sealed.len()];
         let n = self.noise.read_message(self.nonce, &sealed, &mut plain).map_err(bad)?;
@@ -278,7 +278,7 @@ mod tests {
         let mut r = desk.channel.reader().unwrap();
         let mut got = vec![];
         loop {
-            match r.next().unwrap() {
+            match r.read().unwrap() {
                 Msg::Video(last, part) => {
                     got.extend(part);
                     if last {

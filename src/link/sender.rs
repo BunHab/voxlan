@@ -15,10 +15,18 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     Searching,
-    Connecting { name: String },
+    Connecting {
+        name: String,
+    },
     /// Compare codes. `ours` once this side has said yes.
-    Pairing { name: String, code: String, ours: bool },
-    Live { name: String },
+    Pairing {
+        name: String,
+        code: String,
+        ours: bool,
+    },
+    Live {
+        name: String,
+    },
     /// Disconnected on purpose; stays that way until a receiver is picked.
     Idle,
 }
@@ -174,8 +182,8 @@ impl Sender {
             pcm.push(v);
             if pcm.len() == FRAME {
                 let mut bytes = [0; FRAME * 2];
-                for (b, v) in bytes.chunks_exact_mut(2).zip(&*pcm) {
-                    b.copy_from_slice(&v.to_le_bytes());
+                for (b, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&*pcm) {
+                    *b = v.to_le_bytes();
                 }
                 if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
                     let _ = line.udp.send(packet);
@@ -369,7 +377,7 @@ impl Shared {
         let mut reader = line.channel.reader()?;
         let mut saved = known;
         loop {
-            if reader.next()? == Msg::Accept {
+            if reader.read()? == Msg::Accept {
                 line.theirs.store(true, Relaxed);
             }
             if !saved && line.ours.load(Relaxed) {

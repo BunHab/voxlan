@@ -294,7 +294,7 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
     let mut reader = source.channel.reader()?;
     let mut jpeg = vec![];
     loop {
-        match reader.next()? {
+        match reader.read()? {
             Msg::Accept => source.theirs.store(true, Relaxed),
             Msg::Muted(m) => {
                 source.muted.store(m, Relaxed);
