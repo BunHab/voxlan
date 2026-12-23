@@ -1,4 +1,5 @@
 use crate::app::State;
+use crate::audio::check::Check;
 use crate::audio::output::mic_name;
 use crate::camera;
 use crate::engine::{Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
@@ -230,6 +231,9 @@ fn output(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(step("+", "Louder", 3)),
         )
         .child(advice);
+    if v.phones.iter().any(|p| p.live) {
+        c = c.child(sound_check(v.check, k));
+    }
     if v.output.is_none() {
         c = c.child(
             Button::new(format!("Get {CABLE}"))
@@ -241,6 +245,20 @@ fn output(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     c
+}
+
+fn sound_check(check: Check, k: &Kit) -> El {
+    let say = match check {
+        Check::Idle => "Record a few seconds and hear them back.",
+        Check::Recording => "Say something into the phone…",
+        Check::Playing => "Playing back what came through.",
+        Check::Silent => "Heard nothing. Is the phone muted?",
+    };
+    let mut r = row().key("check").w_full().min_h(44.0).items_center().gap(12.0).child(quiet(k, say).grow(1.0).shrink());
+    if matches!(check, Check::Idle | Check::Silent) {
+        r = r.child(Button::new("Test sound").on_press(|s: &mut State| s.run(|e| e.test_sound())).build(k).key("test"));
+    }
+    r
 }
 
 const CABLE: &str = if cfg!(target_os = "macos") { "BlackHole" } else { "VB-CABLE" };

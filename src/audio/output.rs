@@ -30,6 +30,12 @@ pub fn pick(all: &[AudioOutputDevice], chosen: Option<&str>) -> Option<AudioOutp
     by_id.or_else(|| all.iter().find(|d| is_cable(d.name()))).cloned()
 }
 
+/// Somewhere a person can hear, for playing a recording back.
+pub fn speakers(all: &[AudioOutputDevice]) -> Option<&AudioOutputDevice> {
+    let audible = || all.iter().filter(|d| !is_cable(d.name()));
+    audible().find(|d| d.is_default()).or_else(|| audible().next())
+}
+
 /// Linear gain, shared with the audio thread.
 #[derive(Clone)]
 pub struct Gain(Arc<AtomicU32>);
@@ -108,6 +114,14 @@ mod tests {
         assert_eq!(pick(&all, Some("spk")).unwrap().id(), "spk");
         assert_eq!(pick(&all, Some("unplugged")).unwrap().id(), "bh");
         assert!(pick(&[speakers], None).is_none());
+    }
+
+    #[test]
+    fn plays_back_where_someone_can_hear_it() {
+        let cable = dev("bh", "BlackHole 2ch", true);
+        let headphones = dev("hp", "Headphones", false);
+        assert_eq!(speakers(&[cable.clone(), headphones]).unwrap().id(), "hp");
+        assert!(speakers(&[cable]).is_none());
     }
 
     #[test]

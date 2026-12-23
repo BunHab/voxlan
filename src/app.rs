@@ -1,3 +1,4 @@
+use crate::audio::check::Check;
 use crate::engine::{Engine, Output, Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View, glow};
 use crate::link::discovery::Found;
 use crate::link::sender::{Phase, Status};
@@ -183,6 +184,12 @@ const SCENES: &[Scene] = &[
     ("pairing", |s| s.view = View::Receive(scene::receiving(vec![scene::phone(false)]))),
     ("live", |s| {
         s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
+        s.level.set(0.7);
+    }),
+    ("sound-check", |s| {
+        let mut v = scene::receiving(vec![scene::phone(true)]);
+        v.check = Check::Recording;
+        s.view = View::Receive(v);
         s.level.set(0.7);
     }),
     ("camera", |s| {

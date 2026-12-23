@@ -2,11 +2,12 @@
 //! phone locked. The UI reads [`View`] and calls the methods on [`Engine`]; that's all it does.
 
 use crate::audio::capture::Mic;
+use crate::audio::check::{self, Check, Tape};
 use crate::audio::output::{self, Gain, Speaker};
 use crate::camera::{Camera, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
-use crate::link::{Notify, discovery};
+use crate::link::{FRAME, Notify, RATE, discovery};
 use crate::store::{Store, device_name};
 use rune::native_surface::{ByteFrame, Format};
 use rune::{Live, NativeSurface};
@@ -46,6 +47,7 @@ pub struct ReceiveView {
     pub output: Option<Output>,
     pub gain_db: i32,
     pub camera_url: Option<String>,
+    pub check: Check,
     pub trouble: Option<String>,
 }
 
@@ -95,6 +97,8 @@ struct Inner {
     /// Nobody is looking at a hidden window, so don't decode or animate for it.
     visible: AtomicBool,
     gain: Gain,
+    tape: Arc<Tape>,
+    check: Mutex<Check>,
 }
 
 /// Wakes the engine's thread.
@@ -143,6 +147,8 @@ impl Engine {
                 camera: Mutex::default(),
                 trouble: Mutex::default(),
                 visible: AtomicBool::new(true),
+                tape: Arc::default(),
+                check: Mutex::default(),
             }),
             level: Live::new(0.0),
             glow: Live::new(glow(0.0)),
@@ -255,6 +261,65 @@ impl Engine {
         self.inner.store.update(|s| s.gain_db = (s.gain_db + by).clamp(-12, 24));
         self.inner.gain.set_db(self.inner.store.get().gain_db);
         self.inner.bell.ring();
+    }
+
+    /// Records the phone for a few seconds and plays that back over the speakers.
+    pub fn test_sound(&self) {
+        let Some(h) = self.host() else { return };
+        {
+            let mut check = self.inner.check.lock().unwrap();
+            if matches!(*check, Check::Recording | Check::Playing) {
+                return;
+            }
+            *check = Check::Recording;
+        }
+        self.inner.bell.ring();
+        let e = self.clone();
+        std::thread::spawn(move || {
+            let take = e.record(&h);
+            drop(h);
+            let Some(take) = take else { return e.set_check(Check::Silent) };
+            e.set_check(Check::Playing);
+            if let Err(why) = e.play(take) {
+                e.inner.complain()(format!("Couldn't play the test back: {why}"));
+            }
+            e.set_check(Check::Idle);
+        });
+    }
+
+    fn set_check(&self, check: Check) {
+        *self.inner.check.lock().unwrap() = check;
+        self.inner.bell.ring();
+    }
+
+    fn record(&self, h: &Host) -> Option<Vec<f32>> {
+        // With a cable the tape listens in on that. Without one nobody is pulling the sound
+        // through, so do it here.
+        let idle = matches!(self.view(), View::Receive(v) if v.output.is_none());
+        let mix = idle.then(|| h.mixer());
+        let tape = &self.inner.tape;
+        tape.start();
+        let start = Instant::now();
+        let mut block = Duration::ZERO;
+        while !tape.full() && start.elapsed() < Duration::from_secs(check::SECONDS as u64 + 1) {
+            if let Some(mix) = &mix {
+                let mut buf = [0.0; FRAME];
+                mix(&mut buf);
+                tape.record(&buf);
+            }
+            block += Duration::from_millis(10);
+            std::thread::sleep((start + block).saturating_duration_since(Instant::now()));
+        }
+        tape.stop()
+    }
+
+    fn play(&self, take: Vec<f32>) -> Result<(), String> {
+        let all = output::devices();
+        let speakers = output::speakers(&all).ok_or("there are no speakers")?;
+        let long = Duration::from_secs_f64(take.len() as f64 / RATE as f64);
+        let _speaker = Speaker::open(speakers, self.inner.gain.clone(), check::once(take))?;
+        std::thread::sleep(long + Duration::from_millis(300));
+        Ok(())
     }
 
     fn run(self) {
@@ -472,7 +537,12 @@ impl Work {
             self.speaker = None;
             let all = devices.unwrap_or_else(output::devices);
             if let Some(d) = want.and_then(|id| output::pick(&all, Some(&id))) {
-                match Speaker::open(&d, e.inner.gain.clone(), h.mixer()) {
+                let (mix, tape) = (h.mixer(), e.inner.tape.clone());
+                let mix = move |out: &mut [f32]| {
+                    mix(out);
+                    tape.record(out);
+                };
+                match Speaker::open(&d, e.inner.gain.clone(), mix) {
                     Ok(s) => self.speaker = Some(s),
                     Err(why) => trouble = Some(format!("Couldn't play into {}: {why}", d.name())),
                 }
@@ -489,6 +559,11 @@ impl Work {
         }
         let camera_url = h.feed().on().then(|| e.camera_url()).flatten();
 
+        let mut check = e.inner.check.lock().unwrap();
+        if !self.live && *check == Check::Silent {
+            *check = Check::Idle;
+        }
+
         View::Receive(ReceiveView {
             address: self.address.clone(),
             phones,
@@ -496,6 +571,7 @@ impl Work {
             output,
             gain_db: settings.gain_db,
             camera_url,
+            check: *check,
             trouble,
         })
     }
