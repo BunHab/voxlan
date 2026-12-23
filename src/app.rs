@@ -108,10 +108,17 @@ fn run(app: App<State>) {
             if headless() || TRAY.with_borrow(Option::is_some) {
                 return;
             }
-            let menu = vec![TrayItem::action("open", "Open voxlan"), TrayItem::Separator, TrayItem::action("quit", "Quit")];
+            // Shortcuts are display-only hints: the OS routes Cmd+Q / Ctrl+Q to the window's
+            // own menu bar, and the tray only reflects them.
+            let quit = TrayItem::action("quit", "Quit voxlan");
+            let open = TrayItem::action("open", "Open voxlan");
+            let menu = match "mod+q".parse::<rune::Shortcut>() {
+                Ok(s) => vec![open, TrayItem::Separator, quit.key_equivalent(s)],
+                Err(_) => vec![open, TrayItem::Separator, quit],
+            };
             let icon = TrayIcon::rgba(TRAY_SIZE, TRAY_SIZE, tray_pixels()).template(true);
             let handle = handle.clone();
-            let tray = Tray::new(TraySpec::new("app.voxlan", "voxlan", icon).tooltip("voxlan").menu(menu), move |event| match event {
+            let tray = Tray::new(TraySpec::new("app.voxlan", "voxlan", icon).tooltip("voxlan — phone as a mic").menu(menu), move |event| match event {
                 TrayEvent::Menu(id) if id == "quit" => handle.quit(),
                 TrayEvent::Menu(_) | TrayEvent::Activate { .. } => handle.open(),
                 _ => {}
@@ -168,13 +175,7 @@ mod scene {
     pub fn receiving(phones: Vec<Phone>) -> ReceiveView {
         let cable = Output { id: "vx".into(), name: "voxlan".into(), cable: true };
         let speakers = Output { id: "spk".into(), name: "MacBook Pro Speakers".into(), cable: false };
-        ReceiveView {
-            address: "192.168.1.20".into(),
-            phones,
-            outputs: vec![speakers, cable.clone()],
-            output: Some(cable),
-            ..Default::default()
-        }
+        ReceiveView { address: "192.168.1.20".into(), phones, outputs: vec![speakers, cable.clone()], output: Some(cable), ..Default::default() }
     }
 
     pub fn phone(live: bool) -> Phone {
