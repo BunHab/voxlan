@@ -1,7 +1,7 @@
 use crate::app::State;
 use crate::audio::output::mic_name;
 use crate::camera;
-use crate::engine::{Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
+use crate::engine::{Engine, Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
 use crate::link::sender::Phase;
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, TextInput};
@@ -245,6 +245,20 @@ fn microphone(v: &ReceiveView, k: &Kit) -> El {
     }
 }
 
+/// − +6 dB +
+fn decibels(db: i32, size: ControlSize, nudge: fn(&Engine, i32), k: &Kit) -> El {
+    let step = |label: &'static str, name: &'static str, by: i32| {
+        Button::new(label).control_size(size).on_press(move |s: &mut State| s.run(|e| nudge(e, by))).build(k).label(name).key(name)
+    };
+    let now = if db == 0 { "0 dB".into() } else { format!("{db:+} dB") };
+    row()
+        .items_center()
+        .gap(12.0)
+        .child(step("−", "Quieter", -3))
+        .child(text(now).font(k.ty.body.clone().features("'tnum' 1")).color(k.c.text_muted).w(52.0).align(Align::Center))
+        .child(step("+", "Louder", 3))
+}
+
 // ---- Settings ----
 
 fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -272,16 +286,8 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .open_state(&s.outputs, |s: &mut State| &mut s.outputs)
         .on_choose(|s: &mut State, id: &str, _| s.run(|e| e.set_output(Some(id.to_owned()))))
         .build(k, layer);
-    let step = |label: &'static str, name: &'static str, by: i32| {
-        Button::new(label).on_press(move |s: &mut State| s.run(|e| e.nudge_gain(by))).build(k).label(name)
-    };
-    let gain = if v.gain_db == 0 { "0 dB".into() } else { format!("{:+} dB", v.gain_db) };
-    let mut page = page.child(line("Play into".into()).child(picker)).child(
-        line("Volume".into())
-            .child(step("−", "Quieter", -3))
-            .child(text(gain).font(k.ty.body.clone().features("'tnum' 1")).color(k.c.text_muted).w(52.0).align(Align::Center))
-            .child(step("+", "Louder", 3)),
-    );
+    let volume = decibels(v.gain_db, ControlSize::default(), |e, by| e.nudge_gain(by), k);
+    let mut page = page.child(line("Play into".into()).child(picker)).child(line("Volume".into()).child(volume));
     for p in v.phones.iter().filter(|p| p.live) {
         let session = p.session;
         let bye = Button::new("Disconnect").on_press(move |s: &mut State| s.run(|e| e.drop_phone(session))).build(k);
@@ -386,7 +392,14 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
                 .center()
                 .gap(20.0)
                 .child(button)
-                .child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))),
+                .child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state)))
+                .child(
+                    col()
+                        .items_center()
+                        .gap(8.0)
+                        .child(quiet(k, "Mic boost"))
+                        .child(decibels(v.boost_db, ControlSize::ExtraLarge, |e, by| e.nudge_boost(by), k)),
+                ),
         )
         .child(controls)
 }

@@ -28,12 +28,14 @@ pub struct Settings {
     /// Output device id. `None` looks for a virtual cable.
     pub output: Option<String>,
     pub gain_db: i32,
+    /// For the microphone, when sending.
+    pub boost_db: i32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let (secret, public) = crate::link::secure::keypair();
-        Settings { secret, public, trusted: vec![], sends: None, output: None, gain_db: 0 }
+        Settings { secret, public, trusted: vec![], sends: None, output: None, gain_db: 0, boost_db: 0 }
     }
 }
 

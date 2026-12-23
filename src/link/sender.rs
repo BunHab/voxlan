@@ -3,6 +3,7 @@
 use super::discovery::{Found, look, short_id};
 use super::secure::{self, Channel, Me, Msg};
 use super::{FRAME, Notify};
+use crate::audio::output::{Gain, soften};
 use crate::store::Store;
 use std::collections::HashSet;
 use std::io;
@@ -60,6 +61,7 @@ struct Shared {
     wake: Condvar,
     muted: AtomicBool,
     camera: AtomicBool,
+    boost: Gain,
     peak: AtomicU32,
     stop: AtomicBool,
     notify: Notify,
@@ -81,6 +83,7 @@ impl Sender {
             wake: Condvar::new(),
             muted: AtomicBool::new(false),
             camera: AtomicBool::new(false),
+            boost: Gain::new(s.boost_db),
             peak: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             notify,
@@ -141,6 +144,10 @@ impl Sender {
         self.0.tell(&Msg::Muted(muted));
     }
 
+    pub fn set_boost(&self, db: i32) {
+        self.0.boost.set_db(db);
+    }
+
     pub fn camera_off(&self) {
         self.0.camera.store(false, Relaxed);
         self.0.tell(&Msg::VideoOff);
@@ -159,9 +166,10 @@ impl Sender {
         }
         let mut p = line.pending.lock().unwrap();
         let (seq, pcm, packet) = &mut *p;
+        let boost = self.0.boost.get();
         let mut peak = 0;
         for s in samples {
-            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            let v = (soften(s * boost) * 32767.0) as i16;
             peak = peak.max(v.unsigned_abs());
             pcm.push(v);
             if pcm.len() == FRAME {

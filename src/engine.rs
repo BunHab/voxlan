@@ -34,6 +34,7 @@ pub enum View {
 pub struct SendView {
     pub status: Status,
     pub muted: bool,
+    pub boost_db: i32,
     /// `Some(front)` while filming.
     pub camera: Option<bool>,
     pub trouble: Option<String>,
@@ -275,6 +276,16 @@ impl Engine {
         self.inner.bell.ring();
     }
 
+    /// Makes this device's microphone louder before it's sent.
+    pub fn nudge_boost(&self, by: i32) {
+        self.inner.store.update(|s| s.boost_db = (s.boost_db + by).clamp(0, 36));
+        let db = self.inner.store.get().boost_db;
+        if let Some(s) = self.sender() {
+            s.set_boost(db);
+        }
+        self.inner.bell.ring();
+    }
+
     pub fn nudge_gain(&self, by: i32) {
         self.inner.store.update(|s| s.gain_db = (s.gain_db + by).clamp(-12, 24));
         self.inner.gain.set_db(self.inner.store.get().gain_db);
@@ -485,6 +496,7 @@ impl Work {
         View::Send(SendView {
             status,
             muted: e.inner.muted.load(Relaxed),
+            boost_db: e.inner.store.get().boost_db,
             camera: self.camera.as_ref().map(|c| c.front),
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
@@ -615,7 +627,7 @@ impl Engine {
 fn blank(sends: bool) -> View {
     if sends {
         let status = Status { phase: Phase::Searching, nearby: vec![], error: None };
-        View::Send(SendView { status, muted: false, camera: None, trouble: None })
+        View::Send(SendView { status, muted: false, boost_db: 0, camera: None, trouble: None })
     } else {
         View::Receive(ReceiveView::default())
     }

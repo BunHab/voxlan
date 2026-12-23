@@ -113,6 +113,22 @@ fn listening_in_is_separate_from_the_microphone() {
 }
 
 #[test]
+fn boosting_the_microphone_makes_it_louder() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    let level = |db| {
+        s.set_boost(db);
+        rms(&talk(&h, &s, 1000)[RATE as usize / 2..])
+    };
+    assert!((level(0) - 0.354).abs() < 0.02);
+    // Would be far over full scale, so it has to be held back.
+    let loud = level(24);
+    assert!(loud > 0.8 && loud <= 1.0, "{loud}");
+}
+
+#[test]
 fn turning_a_phone_down_ends_the_call() {
     let (h, addr) = host(&Store::in_memory());
     let s = Sender::start(Store::in_memory(), "phone", false, quiet());

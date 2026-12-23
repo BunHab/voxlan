@@ -162,7 +162,7 @@ mod scene {
     }
 
     pub fn sending(phase: Phase) -> View {
-        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, camera: None, trouble: None })
+        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, boost_db: 6, camera: None, trouble: None })
     }
 
     pub fn receiving(phones: Vec<Phone>) -> ReceiveView {

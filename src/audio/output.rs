@@ -56,7 +56,7 @@ impl Gain {
         self.0.store(10f32.powf(db as f32 / 20.0).to_bits(), Relaxed);
     }
 
-    fn get(&self) -> f32 {
+    pub fn get(&self) -> f32 {
         f32::from_bits(self.0.load(Relaxed))
     }
 }
@@ -97,7 +97,7 @@ fn render(stereo: &mut [f32], gain: f32, mix: &impl Fn(&mut [f32])) -> usize {
 }
 
 /// Straight through at normal levels, rounded off near full scale instead of crackling.
-fn soften(x: f32) -> f32 {
+pub fn soften(x: f32) -> f32 {
     let a = x.abs();
     if a <= 0.8 { x } else { x.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh()) }
 }
@@ -119,6 +119,17 @@ mod tests {
         assert_eq!(pick(&all, Some("spk")).unwrap().id(), "spk");
         assert_eq!(pick(&all, Some("unplugged")).unwrap().id(), "bh");
         assert!(pick(&[speakers], None).is_none());
+    }
+
+    #[test]
+    fn turning_it_up_makes_it_louder_but_never_too_loud() {
+        let play = |db: i32, level: f32| {
+            let mut out = [0.0; 4];
+            render(&mut out, Gain::new(db).get(), &|mono: &mut [f32]| mono.fill(level));
+            out[0]
+        };
+        assert!((play(12, 0.05) / play(0, 0.05) - 3.98).abs() < 0.01);
+        assert!(play(24, 1.0) <= 1.0 && play(24, -1.0) >= -1.0);
     }
 
     #[test]
