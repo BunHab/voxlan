@@ -2,12 +2,11 @@
 //! phone locked. The UI reads [`View`] and calls the methods on [`Engine`]; that's all it does.
 
 use crate::audio::capture::Mic;
-use crate::audio::check::{self, Check, Tape};
 use crate::audio::output::{self, Gain, Speaker};
 use crate::camera::{Camera, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
-use crate::link::{FRAME, Notify, RATE, discovery};
+use crate::link::{Notify, discovery};
 use crate::store::{Store, device_name};
 use rune::native_surface::{ByteFrame, Format};
 use rune::{Live, NativeSurface};
@@ -49,7 +48,8 @@ pub struct ReceiveView {
     pub output: Option<Output>,
     pub gain_db: i32,
     pub camera_url: Option<String>,
-    pub check: Check,
+    /// The phone is playing through the speakers right now.
+    pub listening: bool,
     /// voxlan's own microphone could be added to this computer, but hasn't been.
     pub can_add_mic: bool,
     pub trouble: Option<String>,
@@ -101,8 +101,7 @@ struct Inner {
     /// Nobody is looking at a hidden window, so don't decode or animate for it.
     visible: AtomicBool,
     gain: Gain,
-    tape: Arc<Tape>,
-    check: Mutex<Check>,
+    listen: AtomicBool,
     /// The list of audio devices is out of date.
     stale: AtomicBool,
 }
@@ -129,9 +128,7 @@ impl Bell {
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
-    /// 0 to 1, already on a decibel scale.
-    pub level: Live<f32>,
-    /// The same, as a scale for the rings around the mic button.
+    /// How loud it is, as a scale for the rings around the microphone.
     pub glow: Live<f32>,
     pub preview: NativeSurface,
 }
@@ -165,11 +162,9 @@ impl Engine {
                 camera: Mutex::default(),
                 trouble: Mutex::default(),
                 visible: AtomicBool::new(true),
-                tape: Arc::default(),
-                check: Mutex::default(),
+                listen: AtomicBool::new(false),
                 stale: AtomicBool::new(false),
             }),
-            level: Live::new(0.0),
             glow: Live::new(glow(0.0)),
             preview: NativeSurface::new(),
         };
@@ -286,28 +281,11 @@ impl Engine {
         self.inner.bell.ring();
     }
 
-    /// Records the phone for a few seconds and plays that back over the speakers.
-    pub fn test_sound(&self) {
-        let Some(h) = self.host() else { return };
-        {
-            let mut check = self.inner.check.lock().unwrap();
-            if matches!(*check, Check::Recording | Check::Playing) {
-                return;
-            }
-            *check = Check::Recording;
-        }
+    /// Plays the phone through the speakers as it comes in, on top of where it already goes.
+    pub fn toggle_listen(&self) {
+        *self.inner.trouble.lock().unwrap() = None;
+        self.inner.listen.fetch_xor(true, Relaxed);
         self.inner.bell.ring();
-        let e = self.clone();
-        std::thread::spawn(move || {
-            let take = e.record(&h);
-            drop(h);
-            let Some(take) = take else { return e.set_check(Check::Silent) };
-            e.set_check(Check::Playing);
-            if let Err(why) = e.play(take) {
-                e.inner.complain()(format!("Couldn't play the test back: {why}"));
-            }
-            e.set_check(Check::Idle);
-        });
     }
 
     /// Asks for an administrator's password, then other apps can pick "voxlan" as their mic.
@@ -335,41 +313,6 @@ impl Engine {
     #[cfg(not(target_os = "macos"))]
     pub fn add_mic(&self) {}
 
-    fn set_check(&self, check: Check) {
-        *self.inner.check.lock().unwrap() = check;
-        self.inner.bell.ring();
-    }
-
-    fn record(&self, h: &Host) -> Option<Vec<f32>> {
-        // With a cable the tape listens in on that. Without one nobody is pulling the sound
-        // through, so do it here.
-        let idle = matches!(self.view(), View::Receive(v) if v.output.is_none());
-        let mix = idle.then(|| h.mixer());
-        let tape = &self.inner.tape;
-        tape.start();
-        let start = Instant::now();
-        let mut block = Duration::ZERO;
-        while !tape.full() && start.elapsed() < Duration::from_secs(check::SECONDS as u64 + 1) {
-            if let Some(mix) = &mix {
-                let mut buf = [0.0; FRAME];
-                mix(&mut buf);
-                tape.record(&buf);
-            }
-            block += Duration::from_millis(10);
-            std::thread::sleep((start + block).saturating_duration_since(Instant::now()));
-        }
-        tape.stop()
-    }
-
-    fn play(&self, take: Vec<f32>) -> Result<(), String> {
-        let all = output::devices();
-        let speakers = output::speakers(&all).ok_or("there are no speakers")?;
-        let long = Duration::from_secs_f64(take.len() as f64 / RATE as f64);
-        let _speaker = Speaker::open(speakers, self.inner.gain.clone(), check::once(take))?;
-        std::thread::sleep(long + Duration::from_millis(300));
-        Ok(())
-    }
-
     fn run(self) {
         let mut work = Work::default();
         let mut last_look = Instant::now() - Duration::from_secs(9);
@@ -395,7 +338,6 @@ impl Engine {
                 work.level = 0.0;
             }
             if metering || !work.live {
-                self.level.set(work.level);
                 self.glow.set(glow(work.level));
             }
         }
@@ -458,6 +400,8 @@ struct Work {
     mic_failed: Option<Instant>,
     camera: Option<Camera>,
     speaker: Option<Speaker>,
+    /// For listening in.
+    ear: Option<Speaker>,
     previewing: Arc<AtomicBool>,
     last_live: Option<Instant>,
     live: bool,
@@ -470,6 +414,8 @@ struct Work {
 impl Work {
     fn send(&mut self, e: &Engine, s: &Arc<Sender>) -> View {
         self.speaker = None;
+        self.ear = None;
+        e.inner.listen.store(false, Relaxed);
         let status = s.status();
         self.live = matches!(status.phase, Phase::Live { .. });
         if self.live {
@@ -555,14 +501,15 @@ impl Work {
                 live: s.live(),
                 muted: s.muted(),
                 // Rounded so the number (and the window) isn't redrawn every second.
-                latency_ms: (s.latency_ms() / 10.0).round() as u32 * 10,
+                latency_ms: (s.latency_ms() / 5.0).round() as u32 * 5,
             })
             .collect();
         self.live = phones.iter().any(|p| p.live);
 
         let settings = e.inner.store.get();
         // Asking the system is slow-ish. Devices don't come and go that often.
-        let rested = self.outputs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(if self.live { 15 } else { 5 }));
+        let rest = if self.live && self.ear.is_none() { 15 } else { 5 };
+        let rested = self.outputs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(rest));
         let stale = rested && e.inner.visible.load(Relaxed) || self.outputs_at.is_none() || e.inner.stale.swap(false, Relaxed);
         let lost = self.speaker.as_ref().is_some_and(Speaker::lost);
         let mut devices = None;
@@ -583,16 +530,35 @@ impl Work {
         let mut trouble = e.inner.trouble.lock().unwrap().clone();
         if lost || current != want {
             self.speaker = None;
-            let all = devices.unwrap_or_else(output::devices);
-            if let Some(d) = want.and_then(|id| output::pick(&all, Some(&id))) {
-                let (mix, tape) = (h.mixer(), e.inner.tape.clone());
-                let mix = move |out: &mut [f32]| {
-                    mix(out);
-                    tape.record(out);
-                };
-                match Speaker::open(&d, e.inner.gain.clone(), mix) {
+            let all = devices.get_or_insert_with(output::devices);
+            if let Some(d) = want.and_then(|id| output::pick(all, Some(&id))) {
+                match Speaker::open(&d, e.inner.gain.clone(), h.mixer()) {
                     Ok(s) => self.speaker = Some(s),
                     Err(why) => trouble = Some(format!("Couldn't play into {}: {why}", d.name())),
+                }
+            }
+        }
+
+        // Once the phone is gone, or plays out loud anyway, there's nothing to listen in on.
+        if !self.live || output.as_ref().is_some_and(|o| !o.cable) {
+            e.inner.listen.store(false, Relaxed);
+        }
+        let listening = e.inner.listen.load(Relaxed);
+        h.listen(listening);
+        if !listening {
+            self.ear = None;
+        } else if devices.is_some() || self.ear.as_ref().is_none_or(Speaker::lost) {
+            let all = devices.unwrap_or_else(output::devices);
+            let to = output::speakers(&all);
+            // Follows along when headphones are plugged in.
+            if self.ear.as_ref().is_none_or(|s| s.lost() || to.is_some_and(|d| d.id() != s.device)) {
+                self.ear = None;
+                match to.ok_or("there are no speakers".to_owned()).and_then(|d| Speaker::open(d, e.inner.gain.clone(), h.ear())) {
+                    Ok(s) => self.ear = Some(s),
+                    Err(why) => {
+                        e.inner.listen.store(false, Relaxed);
+                        e.inner.complain()(format!("Couldn't play the phone here: {why}"));
+                    }
                 }
             }
         }
@@ -607,11 +573,6 @@ impl Work {
         }
         let camera_url = h.feed().on().then(|| e.camera_url()).flatten();
 
-        let mut check = e.inner.check.lock().unwrap();
-        if !self.live && *check == Check::Silent {
-            *check = Check::Idle;
-        }
-
         View::Receive(ReceiveView {
             address: self.address.clone(),
             phones,
@@ -619,7 +580,7 @@ impl Work {
             output,
             gain_db: settings.gain_db,
             camera_url,
-            check: *check,
+            listening: self.ear.is_some(),
             can_add_mic: self.can_add_mic(),
             trouble,
         })

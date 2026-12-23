@@ -1,4 +1,3 @@
-use crate::audio::check::Check;
 use crate::engine::{Engine, Output, Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View, glow};
 use crate::link::discovery::Found;
 use crate::link::sender::{Phase, Status};
@@ -10,10 +9,13 @@ pub struct State {
     /// Absent in headless snapshots.
     pub engine: Option<Engine>,
     pub view: View,
-    pub level: Live<f32>,
     pub glow: Live<f32>,
     pub preview: NativeSurface,
+    /// The settings are showing instead of everything else.
+    pub settings: bool,
     pub outputs: SelectState,
+    /// The camera's address was just copied.
+    pub copied: bool,
     /// The "type an address" field, while it's open.
     pub address: Option<TextEdit>,
     pub bad_address: bool,
@@ -24,10 +26,11 @@ impl State {
         State {
             engine: None,
             view: scene::waiting(),
-            level: Live::new(0.0),
             glow: Live::new(0.0),
             preview: NativeSurface::new(),
+            settings: false,
             outputs: SelectState::new(),
+            copied: false,
             address: None,
             bad_address: false,
         }
@@ -58,15 +61,14 @@ pub fn start() {
             }
             let e = Engine::start(wake);
             s.view = e.view();
-            s.level = e.level.clone();
             s.glow = e.glow.clone();
             s.preview = e.preview.clone();
             s.engine = Some(e);
         }),
         poll: Some(poll),
-        min_size: Some((360.0, 480.0)),
+        min_size: Some((320.0, 440.0)),
         scenes: SCENES,
-        ..AppSpec::new("voxlan", (400.0, 620.0), State::new, view::view)
+        ..AppSpec::new("voxlan", (360.0, 560.0), State::new, view::view)
     })
     .app_id("app.voxlan")
     .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)));
@@ -78,6 +80,7 @@ fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
     let now = e.view();
     let changed = now != s.view;
     s.view = now;
+    s.copied &= matches!(&s.view, View::Receive(v) if v.camera_url.is_some());
     changed
 }
 
@@ -175,7 +178,7 @@ mod scene {
     }
 
     pub fn phone(live: bool) -> Phone {
-        Phone { session: 1, name: "Pixel 9".into(), code: "482 193".into(), approved: live, live, muted: false, latency_ms: 40 }
+        Phone { session: 1, name: "Pixel 9".into(), code: "482 193".into(), approved: live, live, muted: false, latency_ms: 25 }
     }
 
     pub fn desk() -> Found {
@@ -189,13 +192,17 @@ const SCENES: &[Scene] = &[
     ("pairing", |s| s.view = View::Receive(scene::receiving(vec![scene::phone(false)]))),
     ("live", |s| {
         s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
-        s.level.set(0.7);
+        s.glow.set(glow(0.6));
     }),
-    ("sound-check", |s| {
+    ("listening", |s| {
         let mut v = scene::receiving(vec![scene::phone(true)]);
-        v.check = Check::Recording;
+        v.listening = true;
         s.view = View::Receive(v);
-        s.level.set(0.7);
+        s.glow.set(glow(0.6));
+    }),
+    ("settings", |s| {
+        s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
+        s.settings = true;
     }),
     ("camera", |s| {
         let mut v = scene::receiving(vec![scene::phone(true)]);
@@ -252,13 +259,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_bad_address_is_pointed_out() {
-        let mut rt = show("phone-choose");
-        let (x, y) = rt.find("connect").expect("connect button");
+    fn press(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn settings_open_and_close() {
+        let mut rt = show("live");
+        assert!(rt.find("listen").is_some());
+        press(&mut rt, "settings");
+        assert!(rt.find("listen").is_none() && rt.find("options").is_some());
+        press(&mut rt, "settings");
+        assert!(rt.find("listen").is_some());
+    }
+
+    #[test]
+    fn a_bad_address_is_pointed_out() {
+        let mut rt = show("phone-choose");
+        press(&mut rt, "connect");
         assert!(rt.state.bad_address);
     }
 }

@@ -25,6 +25,8 @@ pub struct Source {
     pub code: String,
     channel: Channel,
     jitter: Mutex<Jitter>,
+    /// A second copy for listening in, since that's another device with its own clock.
+    ear: Mutex<Jitter>,
     ours: AtomicBool,
     theirs: AtomicBool,
     muted: AtomicBool,
@@ -46,7 +48,8 @@ impl Source {
     }
 
     pub fn latency_ms(&self) -> f32 {
-        self.jitter.lock().unwrap().latency_ms()
+        let mic = self.jitter.lock().unwrap().latency_ms();
+        if mic > 0.0 { mic } else { self.ear.lock().unwrap().latency_ms() }
     }
 
     /// Loudest sample since the last call, `0.0..=1.0`.
@@ -108,6 +111,7 @@ struct Shared {
     me: Me,
     sources: Mutex<Vec<Arc<Source>>>,
     feed: Arc<Feed>,
+    listening: AtomicBool,
     stop: AtomicBool,
     notify: Notify,
 }
@@ -130,6 +134,7 @@ impl Host {
             me,
             sources: Mutex::default(),
             feed: Arc::default(),
+            listening: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             notify,
         });
@@ -169,10 +174,29 @@ impl Host {
 
     /// Something the audio output can pull from without holding on to the host.
     pub fn mixer(&self) -> impl Fn(&mut [f32]) + Send + Sync + 'static {
+        self.pull(|s| &s.jitter)
+    }
+
+    /// The same sound again, while [`Host::listen`] is on.
+    pub fn ear(&self) -> impl Fn(&mut [f32]) + Send + Sync + 'static {
+        self.pull(|s| &s.ear)
+    }
+
+    pub fn listen(&self, on: bool) {
+        if self.shared.listening.swap(on, Relaxed) != on {
+            for s in self.sources() {
+                let mut fresh = Jitter::default();
+                fresh.muted = s.muted();
+                *s.ear.lock().unwrap() = fresh;
+            }
+        }
+    }
+
+    fn pull(&self, buffer: fn(&Source) -> &Mutex<Jitter>) -> impl Fn(&mut [f32]) + Send + Sync + 'static {
         let shared = self.shared.clone();
         move |out| {
             for s in shared.sources.lock().unwrap().iter().filter(|s| s.live()) {
-                s.jitter.lock().unwrap().mix(out);
+                buffer(s).lock().unwrap().mix(out);
             }
         }
     }
@@ -237,6 +261,7 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
         code: hs.code,
         channel: hs.channel,
         jitter: Mutex::default(),
+        ear: Mutex::default(),
         ours: AtomicBool::new(known),
         theirs: AtomicBool::new(false),
         muted: AtomicBool::new(false),
@@ -274,6 +299,7 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
             Msg::Muted(m) => {
                 source.muted.store(m, Relaxed);
                 source.jitter.lock().unwrap().muted = m;
+                source.ear.lock().unwrap().muted = m;
             }
             Msg::Video(last, part) if source.live() => {
                 if jpeg.len() + part.len() > MAX_JPEG {
@@ -336,6 +362,9 @@ fn receive(shared: &Shared, udp: &UdpSocket) {
         let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         source.peak.fetch_max(peak as u32, Relaxed);
         source.jitter.lock().unwrap().push(seq, &frame);
+        if shared.listening.load(Relaxed) {
+            source.ear.lock().unwrap().push(seq, &frame);
+        }
     }
 }
 

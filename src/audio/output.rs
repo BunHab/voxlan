@@ -31,7 +31,7 @@ pub fn pick(all: &[AudioOutputDevice], chosen: Option<&str>) -> Option<AudioOutp
     by_id.or_else(|| all.iter().find(|d| is_cable(d.name()))).cloned()
 }
 
-/// Somewhere a person can hear, for playing a recording back.
+/// Somewhere a person can hear, for listening in.
 pub fn speakers(all: &[AudioOutputDevice]) -> Option<&AudioOutputDevice> {
     let audible = || all.iter().filter(|d| !is_cable(d.name()));
     audible().find(|d| d.is_default()).or_else(|| audible().next())

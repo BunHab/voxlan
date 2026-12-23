@@ -93,6 +93,26 @@ fn known_devices_connect_without_asking() {
 }
 
 #[test]
+fn listening_in_is_separate_from_the_microphone() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    assert_eq!(rms(&hear(h.ear(), &s, 200)), 0.0);
+    h.listen(true);
+    let (mix, ear) = (h.mixer(), h.ear());
+    let both = |out: &mut [f32]| {
+        let mut other = [0.0; FRAME];
+        mix(&mut other);
+        ear(out);
+        out.iter_mut().zip(other).for_each(|(o, m)| *o = o.abs().min(m.abs()));
+    };
+    assert!(rms(&hear(both, &s, 1000)[RATE as usize / 2..]) > 0.2);
+    h.listen(false);
+    assert_eq!(rms(&hear(h.ear(), &s, 200)), 0.0);
+}
+
+#[test]
 fn turning_a_phone_down_ends_the_call() {
     let (h, addr) = host(&Store::in_memory());
     let s = Sender::start(Store::in_memory(), "phone", false, quiet());
