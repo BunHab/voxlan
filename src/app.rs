@@ -150,7 +150,7 @@ fn tray_pixels() -> Vec<u8> {
     px
 }
 
-/// Made-up states for looking at the UI without a second device: `--snap out.png --scene live`.
+/// Made-up states for looking at the UI without a second device: `cargo run --features snap -- --snap out.png --scene live`.
 mod scene {
     use super::*;
 

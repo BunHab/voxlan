@@ -10,7 +10,22 @@ repository = "https://github.com/BunHab/voxlan"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+# Only what voxlan draws and plays with. The defaults add video codecs, SVG, spelling, web and dev tools.
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = [
+    "accessibility",
+    "desktop-shell",
+    "embedded-sans",
+    "icons",
+    "layer-effects",
+    "macos-media",
+    "macos-standard-menus",
+    "media",
+    "metal-backend",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "windows-media",
+] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false }
 rune-jpeg = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
 serde = { version = "1", features = ["derive"] }
@@ -38,6 +53,8 @@ objc2-core-graphics = "0.3"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-ui-kit = "0.3"
+# rune doesn't pass this one on.
+rune-media-av = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["ios-media"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -45,14 +62,38 @@ libc = "0.2"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 
+# For machines without a usable graphics card.
+[target.'cfg(windows)'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["cpu-boot"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[features]
+# Screenshots: cargo run --features snap -- --snap out.png --scene phone-live
+snap = ["rune/tooling", "rune/png"]
+
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", features = ["test-support"] }
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# These run for every camera frame or every packet of sound.
+[profile.release.package.rune-jpeg]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.snow]
+opt-level = 3
