@@ -1,7 +1,7 @@
 //! This device's camera, as a stream of JPEGs.
 //!
-//! Every frame stands alone, so there is nothing to resync after a hiccup, OBS can read it as
-//! is, and the phone's own hardware does the squeezing.
+//! Every frame stands alone, so there is nothing to resync after a hiccup and OBS can read it
+//! as is.
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
