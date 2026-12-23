@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 /// Phones send, computers receive, unless told otherwise.
 pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
-/// A sleeping phone may not turn the mic back on, so leave it on while the computer is away for
-/// a bit: a restart, or a walk out of Wi-Fi range.
-const LINGER: Duration = Duration::from_secs(600);
+/// An iPhone only keeps running in the background while the mic is on, so leave it on while the
+/// computer is away for a bit: a restart, or a walk out of Wi-Fi range. Android has a service
+/// for that, and a computer can start its mic again whenever.
+const LINGER: Duration = Duration::from_secs(if cfg!(target_os = "ios") { 600 } else { 0 });
 const METER: Duration = Duration::from_millis(50);
 
 /// Everything the window shows.

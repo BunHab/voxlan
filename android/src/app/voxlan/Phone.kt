@@ -1,6 +1,7 @@
 package app.voxlan
 
 import android.Manifest.permission.CAMERA
+import android.Manifest.permission.POST_NOTIFICATIONS
 import android.Manifest.permission.RECORD_AUDIO
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -23,7 +25,8 @@ object Phone {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var app: Context
     private var activity = WeakReference<Activity>(null)
-    private var wantsMic = false
+    var wantsMic = false
+        private set
     private var wantsCamera: Boolean? = null
     private var camera: Camera? = null
 
@@ -37,7 +40,7 @@ object Phone {
         activity = WeakReference(a)
         System.loadLibrary("voxlan")
         val name = Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME)
-        attach(app.filesDir.path, name ?: android.os.Build.MODEL)
+        attach(app.filesDir.path, name ?: Build.MODEL)
     }
 
     @JvmStatic fun startMic() = post {
@@ -47,7 +50,7 @@ object Phone {
 
     @JvmStatic fun stopMic() = post {
         wantsMic = false
-        app.stopService(Intent(app, MicService::class.java))
+        MicService.current?.listen(false)
     }
 
     @JvmStatic fun startCamera(front: Boolean) = post {
@@ -61,10 +64,13 @@ object Phone {
         camera = null
     }
 
-    /** The app is on screen again, which is the one time Android lets a mic that failed restart. */
+    /** The app is on screen, which is the one time Android lets a microphone service start. */
     fun shown() {
-        if (!wantsMic || MicService.on) return
         if (app.checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) runMic() else answered(ASK_MIC, false)
+    }
+
+    fun hidden() {
+        MicService.current?.rest()
     }
 
     fun answered(request: Int, granted: Boolean) {
@@ -75,7 +81,7 @@ object Phone {
     }
 
     private fun runMic() {
-        if (!wantsMic) return
+        MicService.current?.let { return it.listen(wantsMic) }
         try {
             app.startForegroundService(Intent(app, MicService::class.java))
             askToStayAwake()
@@ -109,7 +115,9 @@ object Phone {
     private fun allowed(permission: String, request: Int): Boolean {
         if (app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return true
         val a = activity.get()
-        if (a == null) answered(request, false) else a.requestPermissions(arrayOf(permission), request)
+        // Asking about notifications along the way: that's where the Quit button lives.
+        val ask = if (request == ASK_MIC && Build.VERSION.SDK_INT >= 33) arrayOf(permission, POST_NOTIFICATIONS) else arrayOf(permission)
+        if (a == null) answered(request, false) else a.requestPermissions(ask, request)
         return false
     }
 

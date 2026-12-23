@@ -15,6 +15,11 @@ class MainActivity : RuneActivity() {
         Phone.shown()
     }
 
+    override fun onStop() {
+        super.onStop()
+        Phone.hidden()
+    }
+
     override fun onRequestPermissionsResult(request: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(request, permissions, results)
         Phone.answered(request, results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
