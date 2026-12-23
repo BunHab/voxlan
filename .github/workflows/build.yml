@@ -1,0 +1,90 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUNE_REV: 080b6271e3f0d3e15b2d7c0a718265217a6a8084
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin voxlan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxlan-windows
+          path: target/release/voxlan.exe
+
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked --git https://github.com/anomalyco/rune --rev $RUNE_REV rune-cli
+      - run: rune bundle --sign-identity - --out-dir out
+      - run: mv out/*.zip voxlan-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxlan-mac
+          path: voxlan-mac.zip
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install && rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked --git https://github.com/anomalyco/rune --rev $RUNE_REV rune-cli
+      - run: rune android build --release --out-dir out
+      - run: mv $(find out -name '*.apk' | head -1) voxlan.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxlan-android
+          path: voxlan.apk
+
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: anomalyco/rune
+          ref: ${{ env.RUNE_REV }}
+          path: rune
+      - run: rustup toolchain install && rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: >-
+          bash rune/scripts/ios-app --manifest-path "$PWD/Cargo.toml" --bin voxlan
+          --target device --release --no-sign
+          --info-plist ios/Info.plist --icon assets/icon-ios.png
+          --out out --ipa-out voxlan-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxlan-ios
+          path: voxlan-unsigned.ipa
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create ${{ github.ref_name }} --repo ${{ github.repository }} --generate-notes voxlan*
+        env:
+          GH_TOKEN: ${{ github.token }}
