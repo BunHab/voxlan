@@ -1,0 +1,17 @@
+package app.voxlan
+
+import android.content.pm.PackageManager
+import android.os.Bundle
+import dev.rune.RuneActivity
+
+class MainActivity : RuneActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        Phone.open(this)
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onRequestPermissionsResult(request: Int, permissions: Array<String>, results: IntArray) {
+        super.onRequestPermissionsResult(request, permissions, results)
+        Phone.answered(request, results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+    }
+}

@@ -1,0 +1,93 @@
+//! The parts Android only offers to Java. The other half is `android/src/app/voxlan/Phone.kt`.
+
+use crate::audio::capture::{OnError, OnSamples};
+use crate::camera::OnJpeg;
+use crate::store;
+use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
+use jni::sys::{jboolean, jint};
+use jni::{JNIEnv, JavaVM};
+use std::sync::{Mutex, OnceLock};
+
+/// `Phone` has to be looked up on a Java thread, so it's kept from the first call in.
+static PHONE: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+static MIC: Mutex<Option<(OnSamples, OnError)>> = Mutex::new(None);
+static CAMERA: Mutex<Option<(OnJpeg, OnError)>> = Mutex::new(None);
+
+pub fn start_mic(push: OnSamples, fail: OnError) -> Result<(), String> {
+    *MIC.lock().unwrap() = Some((push, fail));
+    call("startMic", "()V", &[])
+}
+
+pub fn stop_mic() {
+    *MIC.lock().unwrap() = None;
+    let _ = call("stopMic", "()V", &[]);
+}
+
+pub fn start_camera(front: bool, push: OnJpeg, fail: OnError) -> Result<(), String> {
+    *CAMERA.lock().unwrap() = Some((push, fail));
+    call("startCamera", "(Z)V", &[JValue::Bool(front.into())])
+}
+
+pub fn stop_camera() {
+    *CAMERA.lock().unwrap() = None;
+    let _ = call("stopCamera", "()V", &[]);
+}
+
+fn call(method: &str, sig: &str, args: &[JValue]) -> Result<(), String> {
+    let (vm, phone) = PHONE.get().ok_or("voxlan is still starting")?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let done = env.call_static_method(phone, method, sig, args);
+    done.map(drop).map_err(|e| {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        format!("{method}: {e}")
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_attach<'l>(mut env: JNIEnv<'l>, phone: JClass<'l>, dir: JString<'l>, name: JString<'l>) {
+    if let Ok(dir) = env.get_string(&dir) {
+        let _ = store::DATA_DIR.set(String::from(dir).into());
+    }
+    if let Ok(name) = env.get_string(&name) {
+        let _ = store::DEVICE_NAME.set(name.into());
+    }
+    if let (Ok(vm), Ok(phone)) = (env.get_java_vm(), env.new_global_ref(phone)) {
+        let _ = PHONE.set((vm, phone));
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_audio<'l>(env: JNIEnv<'l>, _: JClass<'l>, samples: JFloatArray<'l>, len: jint) {
+    let mut buf = [0.0f32; 480];
+    let n = (len.max(0) as usize).min(buf.len());
+    if env.get_float_array_region(&samples, 0, &mut buf[..n]).is_err() {
+        return;
+    }
+    let push = MIC.lock().unwrap().as_ref().map(|(push, _)| push.clone());
+    if let Some(push) = push {
+        push(&buf[..n]);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_jpeg<'l>(env: JNIEnv<'l>, _: JClass<'l>, frame: JByteArray<'l>) {
+    // This can wait on the network, so nothing may be locked meanwhile.
+    let push = CAMERA.lock().unwrap().as_ref().map(|(push, _)| push.clone());
+    if let (Some(push), Ok(frame)) = (push, env.convert_byte_array(&frame)) {
+        push(&frame);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_failed<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, camera: jboolean, why: JString<'l>) {
+    let Ok(why) = env.get_string(&why).map(String::from) else { return };
+    let fail = if camera != 0 {
+        CAMERA.lock().unwrap().as_ref().map(|(_, fail)| fail.clone())
+    } else {
+        MIC.lock().unwrap().as_ref().map(|(_, fail)| fail.clone())
+    };
+    if let Some(fail) = fail {
+        fail(why);
+    }
+}
