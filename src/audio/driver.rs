@@ -10,6 +10,10 @@ use std::{fs, io};
 pub const ID: &str = "app.voxlan.microphone";
 const HOME: &str = "/Library/Audio/Plug-Ins/HAL/voxlan.driver";
 
+pub fn is_ours(id: &str, _name: &str) -> bool {
+    id == ID
+}
+
 /// `Ok(false)` if the password prompt was cancelled.
 pub fn install() -> Result<bool, String> {
     let dir = std::env::temp_dir().join(format!("voxlan-microphone-{}", std::process::id()));

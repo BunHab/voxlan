@@ -212,7 +212,7 @@ const SCENES: &[Scene] = &[
     }),
     ("no-cable", |s| {
         let mut v = scene::receiving(vec![]);
-        v.can_add_mic = cfg!(target_os = "macos");
+        v.can_add_mic = true;
         v.outputs.pop();
         v.output = None;
         s.view = View::Receive(v);

@@ -288,8 +288,8 @@ impl Engine {
         self.inner.bell.ring();
     }
 
-    /// Asks for an administrator's password, then other apps can pick "voxlan" as their mic.
-    #[cfg(target_os = "macos")]
+    /// Asks for an administrator, then other apps can pick "voxlan" as their mic.
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn add_mic(&self) {
         use crate::audio::driver;
         static BUSY: AtomicBool = AtomicBool::new(false);
@@ -300,7 +300,11 @@ impl Engine {
         std::thread::spawn(move || {
             *e.inner.trouble.lock().unwrap() = None;
             match driver::install() {
-                Ok(true) => e.set_output(Some(driver::ID.into())),
+                Ok(true) => {
+                    if let Some(d) = output::devices().iter().find(|d| driver::is_ours(d.id(), d.name())) {
+                        e.set_output(Some(d.id().to_owned()));
+                    }
+                }
                 Ok(false) => {}
                 Err(why) => e.inner.complain()(format!("Couldn't add the microphone: {why}.")),
             }
@@ -310,7 +314,7 @@ impl Engine {
         });
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn add_mic(&self) {}
 
     fn run(self) {
@@ -588,12 +592,12 @@ impl Work {
 }
 
 impl Work {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn can_add_mic(&self) -> bool {
-        !self.outputs.iter().any(|o| o.id == crate::audio::driver::ID)
+        !self.outputs.iter().any(|o| crate::audio::driver::is_ours(&o.id, &o.name))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn can_add_mic(&self) -> bool {
         false
     }

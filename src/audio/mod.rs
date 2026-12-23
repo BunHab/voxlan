@@ -3,5 +3,8 @@ pub mod aaudio;
 pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod driver;
+#[cfg(windows)]
+#[path = "windows_driver.rs"]
+pub mod driver;
 pub mod jitter;
 pub mod output;

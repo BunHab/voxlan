@@ -149,7 +149,7 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
         };
         return page
             .child(stage().child(disc(s, k, false, &MIC)).child(title(k, "Open voxlan on your phone")).child(quiet(k, hint).align(Align::Center).max_w(280.0)))
-            .children(microphone(v, k));
+            .child(microphone(v, k));
     }
 
     let mut middle = stage();
@@ -172,7 +172,7 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
             middle = middle.child(quiet(k, "Wear headphones, or it will echo."));
         }
     }
-    page.child(middle).children(microphone(v, k))
+    page.child(middle).child(microphone(v, k))
 }
 
 fn new_phone(p: &Phone, k: &Kit) -> El {
@@ -231,23 +231,17 @@ fn picture(s: &State, url: &str, k: &Kit) -> El {
 }
 
 /// How other apps get at the phone, or what's missing for that.
-fn microphone(v: &ReceiveView, k: &Kit) -> Option<El> {
+fn microphone(v: &ReceiveView, k: &Kit) -> El {
     let line = |s: String| quiet(k, s).align(Align::Center);
     let c = col().w_full().items_center().gap(10.0);
-    let missing = "Other apps can't use the phone as a microphone yet.".to_owned();
-    if v.can_add_mic {
-        let add = Button::new("Add microphone").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.run(|e| e.add_mic())).build(k);
-        return Some(c.child(line(missing)).child(add.key("add-mic")));
-    }
     match &v.output {
-        Some(o) if o.cable => Some(c.child(line(format!("In other apps, pick “{}” as the microphone.", mic_name(&o.name))))),
-        Some(o) => Some(c.child(line(format!("Playing out loud on {}.", o.name)))),
-        None => {
-            let get = Button::new(format!("Get {CABLE}")).on_press(|_: &mut State, tx: &mut rune::Tx| {
-                let _ = tx.open_url(CABLE_URL);
-            });
-            Some(c.child(line(missing)).child(get.build(k)))
+        Some(o) if o.cable => c.child(line(format!("In other apps, pick “{}” as the microphone.", mic_name(&o.name)))),
+        _ if v.can_add_mic => {
+            let add = Button::new("Add microphone").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.run(|e| e.add_mic())).build(k);
+            c.child(line("Other apps can't use the phone as a microphone yet.".into())).child(add.key("add-mic"))
         }
+        Some(o) => c.child(line(format!("Playing out loud on {}.", o.name))),
+        None => c.child(line("Pick where the phone should play in the settings.".into())),
     }
 }
 
@@ -295,10 +289,6 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     page
 }
-
-/// Windows only takes audio drivers signed by Microsoft, so there it's somebody else's.
-const CABLE: &str = "VB-CABLE";
-const CABLE_URL: &str = "https://vb-audio.com/Cable/";
 
 // ---- Sending ----
 

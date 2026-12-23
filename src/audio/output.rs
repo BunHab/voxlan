@@ -1,5 +1,5 @@
 //! Where the phone's voice comes out: normally a virtual cable that other apps see as a mic.
-//! On a Mac voxlan brings its own, see `driver`.
+//! voxlan brings its own, see `driver`.
 
 use crate::link::RATE;
 use rune::{AudioOutput, AudioOutputDevice, AudioOutputSpec, AudioOutputState, SampleFormat};
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Playback side of the loopback drivers people actually install, lowercase.
-const CABLES: [&str; 6] = ["blackhole", "cable input", "vb-cable", "voicemeeter input", "loopback audio", "voxlan"];
+const CABLES: [&str; 7] = ["voxlan", "unitra virtual audio cable", "blackhole", "cable input", "vb-cable", "voicemeeter input", "loopback audio"];
 
 pub fn is_cable(name: &str) -> bool {
     let name = name.to_lowercase();
@@ -17,6 +17,10 @@ pub fn is_cable(name: &str) -> bool {
 
 /// What the recording side is called, since that's the name to look for in Discord or Zoom.
 pub fn mic_name(output: &str) -> String {
+    // Windows adds the driver's name in brackets.
+    if output.starts_with("voxlan") {
+        return "voxlan".into();
+    }
     output.replace("CABLE Input", "CABLE Output").replace("Voicemeeter Input", "Voicemeeter Out B1")
 }
 
@@ -115,6 +119,12 @@ mod tests {
         assert_eq!(pick(&all, Some("spk")).unwrap().id(), "spk");
         assert_eq!(pick(&all, Some("unplugged")).unwrap().id(), "bh");
         assert!(pick(&[speakers], None).is_none());
+    }
+
+    #[test]
+    fn names_the_microphone_to_look_for() {
+        assert_eq!(mic_name("voxlan (Unitra Virtual Audio Cable)"), "voxlan");
+        assert_eq!(mic_name("CABLE Input (VB-Audio Virtual Cable)"), "CABLE Output (VB-Audio Virtual Cable)");
     }
 
     #[test]
