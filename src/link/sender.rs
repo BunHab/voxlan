@@ -2,13 +2,14 @@
 
 use super::discovery::{Found, look, short_id};
 use super::secure::{self, Channel, Me, Msg};
-use super::{FRAME, Notify};
-use crate::audio::output::{Gain, soften};
+use super::{FRAME, Notify, Tuning};
+use crate::audio::denoise::Denoiser;
+use crate::audio::output::soften;
 use crate::store::Store;
 use std::collections::HashSet;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,11 @@ struct Shared {
     wake: Condvar,
     muted: AtomicBool,
     camera: AtomicBool,
-    boost: Gain,
+    /// The store's tuning, where the capture thread can get at it. The boost is a factor, as bits.
+    boost: AtomicU32,
+    denoise: AtomicU8,
+    /// Only there while it's wanted. With room for what comes out of it.
+    denoiser: Mutex<Option<(Denoiser, Vec<f32>)>>,
     peak: AtomicU32,
     stop: AtomicBool,
     notify: Notify,
@@ -91,11 +96,14 @@ impl Sender {
             wake: Condvar::new(),
             muted: AtomicBool::new(false),
             camera: AtomicBool::new(false),
-            boost: Gain::new(s.boost_db),
+            boost: AtomicU32::default(),
+            denoise: AtomicU8::default(),
+            denoiser: Mutex::default(),
             peak: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             notify,
         });
+        shared.tune(|_| {});
         let s = shared.clone();
         std::thread::Builder::new().name("voxlan-link".into()).spawn(move || s.run(discover)).expect("thread");
         Sender(shared)
@@ -152,8 +160,14 @@ impl Sender {
         self.0.tell(&Msg::Muted(muted));
     }
 
-    pub fn set_boost(&self, db: i32) {
-        self.0.boost.set_db(db);
+    /// Takes effect right away. [`Sender::send_tuning`] tells the computer.
+    pub fn tune(&self, change: impl FnOnce(&mut Tuning)) {
+        self.0.tune(change);
+    }
+
+    /// Can wait on the network.
+    pub fn send_tuning(&self) {
+        self.0.tell(&Msg::Tuning(self.0.store.get().tuning));
     }
 
     pub fn camera_off(&self) {
@@ -172,9 +186,22 @@ impl Sender {
             line.pending.lock().unwrap().1.clear();
             return;
         }
+        let mut denoiser = self.0.denoiser.lock().unwrap();
+        let samples = match self.0.denoise.load(Relaxed) {
+            0 => {
+                *denoiser = None;
+                samples
+            }
+            strength => {
+                let (d, clean) = denoiser.get_or_insert_default();
+                clean.clear();
+                d.run(samples, strength, clean);
+                clean
+            }
+        };
         let mut p = line.pending.lock().unwrap();
         let (seq, pcm, packet) = &mut *p;
-        let boost = self.0.boost.get();
+        let boost = f32::from_bits(self.0.boost.load(Relaxed));
         let mut peak = 0;
         for s in samples {
             let v = (soften(s * boost) * 32767.0) as i16;
@@ -226,6 +253,18 @@ impl Shared {
         drop(s);
         if changed {
             (self.notify)();
+        }
+    }
+
+    fn tune(&self, change: impl FnOnce(&mut Tuning)) {
+        let before = self.store.get().tuning;
+        let mut t = before;
+        change(&mut t);
+        t = t.limited();
+        self.boost.store(10f32.powf(t.boost_db as f32 / 20.0).to_bits(), Relaxed);
+        self.denoise.store(t.denoise, Relaxed);
+        if t != before {
+            self.store.update(|s| s.tuning = t);
         }
     }
 
@@ -377,8 +416,15 @@ impl Shared {
         let mut reader = line.channel.reader()?;
         let mut saved = known;
         loop {
-            if reader.read()? == Msg::Accept {
-                line.theirs.store(true, Relaxed);
+            match reader.read()? {
+                Msg::Accept => line.theirs.store(true, Relaxed),
+                Msg::Tuning(t) if line.live() => {
+                    self.tune(|now| *now = t);
+                    // In case both ends changed it at once, this one has the last word.
+                    line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
+                    (self.notify)();
+                }
+                _ => {}
             }
             if !saved && line.ours.load(Relaxed) {
                 saved = true;
@@ -387,6 +433,7 @@ impl Shared {
             if line.live() && !*was_live {
                 *was_live = true;
                 line.channel.send(&Msg::Muted(self.muted.load(Relaxed)))?;
+                line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
                 self.set(|s| {
                     if s.phase != Phase::Idle {
                         s.phase = Phase::Live { name: name.to_owned() };

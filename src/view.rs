@@ -1,7 +1,8 @@
 use crate::app::State;
 use crate::audio::output::mic_name;
 use crate::camera;
-use crate::engine::{Engine, Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
+use crate::engine::{Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
+use crate::link::Tuning;
 use crate::link::sender::Phase;
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
@@ -97,7 +98,7 @@ fn quiet(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.body).color(k.c.text_muted).wrap()
 }
 
-/// Monospaced digits; used for latency and gain readouts so the layout doesn't jitter.
+/// Digits of one width, so numbers can change without the rest moving.
 fn tabular(k: &Kit) -> TextStyle {
     k.ty.body.features("'tnum' 1")
 }
@@ -123,7 +124,7 @@ fn code(k: &Kit, digits: &str) -> El {
 /// The microphone, glowing with your voice while someone can hear it. Both ends show the same one.
 fn disc(s: &State, k: &Kit, live: bool, mic: &'static Icon) -> El {
     // A phone's whole screen is this. On a computer it's a small window in a corner.
-    let size = if matches!(s.view, View::Send(_)) { 220.0 } else { 170.0 };
+    let size = if matches!(s.view, View::Send(_)) { 200.0 } else { 150.0 };
     let round = |part: f32| {
         let d = size * part;
         el().size(d, d).radius(d / 2.0).absolute((size - d) / 2.0, (size - d) / 2.0)
@@ -175,6 +176,10 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
         if v.listening {
             middle = middle.child(quiet(k, "Wear headphones, or it will echo."));
         }
+    }
+    for p in &v.phones {
+        middle =
+            middle.children(p.tuning.map(|t| col().key(format!("tuning-{}", p.session)).w_full().items_center().pt(8.0).child(tuning(Some(p.session), t, k))));
     }
     page.child(middle).child(microphone(v, k))
 }
@@ -244,18 +249,38 @@ fn microphone(v: &ReceiveView, k: &Kit) -> El {
     }
 }
 
-/// − +6 dB +
-fn decibels(db: i32, size: ControlSize, nudge: fn(&Engine, i32), k: &Kit) -> El {
-    let step = |label: &'static str, name: &'static str, by: i32| {
-        Button::new(label).control_size(size).on_press(move |s: &mut State| s.run(|e| nudge(e, by))).build(k).label(name).key(name)
+/// How the microphone sounds. The same on both ends, and they keep up with each other.
+fn tuning(phone: Option<u32>, t: Tuning, k: &Kit) -> El {
+    let name = |s| text(s).font(k.ty.body).color(k.c.text_base);
+    let step = |label: &'static str, name: &'static str, by: i8| {
+        Button::new(label).on_press(move |s: &mut State| s.run(|e| e.tune(phone, |t| t.boost_db += by))).build(k).label(name).key(name)
     };
-    let now = if db == 0 { "0 dB".into() } else { format!("{db:+} dB") };
-    row()
+    let now = if t.boost_db == 0 { "0 dB".into() } else { format!("{:+} dB", t.boost_db) };
+    let boost = row()
+        .w_full()
         .items_center()
-        .gap(12.0)
+        .gap(8.0)
+        .child(name("Mic boost").grow(1.0))
         .child(step("−", "Quieter", -3))
-        .child(text(now).font(tabular(k)).color(k.c.text_muted).w(52.0).align(Align::Center))
-        .child(step("+", "Louder", 3))
+        .child(text(now).font(tabular(k)).color(k.c.text_muted).w(56.0).align(Align::Center))
+        .child(step("+", "Louder", 3));
+    let noise = SegmentedControl::new(&["Off", "Low", "Mid", "High"], Some(t.denoise.into()))
+        .label("Noise cancelling")
+        .width(None)
+        .on_pick(move |s: &mut State, i, _| s.run(|e| e.tune(phone, |t| t.denoise = i as u8)))
+        .build(k);
+    col()
+        .key("tuning")
+        .w_full()
+        .max_w(360.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(14.0)
+        .radius(16.0)
+        .border(1.0, k.c.border_weak)
+        .child(boost)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(col().w_full().gap(10.0).child(name("Noise cancelling")).child(noise))
 }
 
 // ---- Settings ----
@@ -289,8 +314,7 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .open_state(&s.outputs, |s: &mut State| &mut s.outputs)
         .on_choose(|s: &mut State, id: &str, _| s.run(|e| e.set_output(Some(id.to_owned()))))
         .build(k, layer);
-    let volume = decibels(v.gain_db, ControlSize::default(), |e, by| e.nudge_gain(by), k);
-    let mut page = page.child(line("Play into".into()).child(picker)).child(line("Volume".into()).child(volume));
+    let mut page = page.child(line("Play into".into()).child(picker));
     for p in v.phones.iter().filter(|p| p.live) {
         let session = p.session;
         let bye = Button::new("Disconnect").on_press(move |s: &mut State| s.run(|e| e.drop_phone(session))).build(k);
@@ -302,13 +326,13 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// How long a phone waits for a computer before it quits.
 fn patience(now: u32, k: &Kit) -> El {
     const CHOICES: [u32; 4] = [30, 5 * 60, 30 * 60, 0];
+    let label = "Close without a computer after";
     let pick = SegmentedControl::new(&["30 s", "5 min", "30 min", "Never"], CHOICES.iter().position(|c| *c == now))
-        .label("Close without a computer after")
+        .label(label)
         .width(None)
         .on_pick(|s: &mut State, i, _| s.run(|e| e.set_patience(CHOICES[i])))
         .build(k);
-    let label = text("Close without a computer after").font(k.ty.body).color(k.c.text_base);
-    col().w_full().pt(14.0).gap(12.0).child(label).child(pick)
+    col().w_full().pt(14.0).gap(12.0).child(text(label).font(k.ty.body).color(k.c.text_base)).child(pick)
 }
 
 // ---- Sending ----
@@ -412,14 +436,10 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
             .on_press(|s: &mut State| s.run(|e| e.disconnect()))
             .build(k),
     );
-    col()
-        .w_full()
-        .grow(1.0)
-        .items_center()
-        .child(col().grow(1.0).center().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(
-            col().items_center().gap(8.0).child(quiet(k, "Mic boost")).child(decibels(v.boost_db, ControlSize::ExtraLarge, |e, by| e.nudge_boost(by), k)),
-        ))
-        .child(controls)
+    let middle =
+        stage().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(tuning(None, v.tuning, k));
+    let middle = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("live").scroll(ScrollSpec::default()).child(middle);
+    col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(middle).child(controls)
 }
 
 fn by_address(s: &State, k: &Kit) -> El {

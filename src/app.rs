@@ -68,7 +68,7 @@ pub fn start() {
         poll: Some(poll),
         min_size: Some((320.0, 440.0)),
         scenes: SCENES,
-        ..AppSpec::new("voxlan", (360.0, 560.0), State::new, view::view)
+        ..AppSpec::new("voxlan", (360.0, 620.0), State::new, view::view)
     })
     .app_id("app.voxlan")
     .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)));
@@ -163,13 +163,16 @@ fn tray_pixels() -> Vec<u8> {
 /// Made-up states for looking at the UI without a second device: `cargo run --features snap -- --snap out.png --scene live`.
 mod scene {
     use super::*;
+    use crate::link::Tuning;
+
+    const TUNING: Tuning = Tuning { boost_db: 6, denoise: 2 };
 
     pub fn waiting() -> View {
         if SENDS_BY_DEFAULT { sending(Phase::Searching) } else { View::Receive(receiving(vec![])) }
     }
 
     pub fn sending(phase: Phase) -> View {
-        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, boost_db: 6, patience: 30, camera: None, trouble: None })
+        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, tuning: TUNING, patience: 30, camera: None, trouble: None })
     }
 
     pub fn receiving(phones: Vec<Phone>) -> ReceiveView {
@@ -179,7 +182,7 @@ mod scene {
     }
 
     pub fn phone(live: bool) -> Phone {
-        Phone { session: 1, name: "Pixel 9".into(), code: "482 193".into(), approved: live, live, muted: false, latency_ms: 25 }
+        Phone { session: 1, name: "Pixel 9".into(), code: "482 193".into(), approved: live, live, muted: false, tuning: Some(TUNING), latency_ms: 25 }
     }
 
     pub fn desk() -> Found {

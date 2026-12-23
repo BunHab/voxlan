@@ -4,6 +4,7 @@
 //! man in the middle from grinding keys until both screens agree, the sender commits to its key
 //! and a nonce before it learns the receiver's nonce.
 
+use super::Tuning;
 use crate::store::clean_name;
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -73,6 +74,8 @@ pub enum Msg {
     Video(bool, Vec<u8>),
     VideoOff,
     Ping,
+    /// To the phone it's a request, from the phone it's how things are.
+    Tuning(Tuning),
 }
 
 fn read_frame(s: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -169,6 +172,7 @@ impl Channel {
             Msg::Video(true, b) => (3, b),
             Msg::VideoOff => (4, &[]),
             Msg::Ping => (5, &[]),
+            Msg::Tuning(t) => (6, &[t.boost_db as u8, t.denoise]),
         };
         self.send_raw(kind, body)
     }
@@ -235,6 +239,7 @@ impl Reader<'_> {
             2 => Msg::Video(false, body),
             3 => Msg::Video(true, body),
             4 => Msg::VideoOff,
+            6 if body.len() >= 2 => Msg::Tuning(Tuning { boost_db: body[0] as i8, denoise: body[1] }.limited()),
             // Unknown kinds come from newer versions. Harmless.
             _ => Msg::Ping,
         })

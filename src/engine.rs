@@ -2,11 +2,11 @@
 //! phone locked. The UI reads [`View`] and calls the methods on [`Engine`]; that's all it does.
 
 use crate::audio::capture::Mic;
-use crate::audio::output::{self, Gain, Speaker};
+use crate::audio::output::{self, Speaker};
 use crate::camera::{Camera, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
-use crate::link::{Notify, discovery};
+use crate::link::{Notify, Tuning, discovery};
 use crate::store::{Store, device_name};
 use rune::native_surface::{ByteFrame, Format};
 use rune::{Live, NativeSurface};
@@ -30,7 +30,7 @@ pub enum View {
 pub struct SendView {
     pub status: Status,
     pub muted: bool,
-    pub boost_db: i32,
+    pub tuning: Tuning,
     /// See [`crate::store::Settings::patience`].
     pub patience: u32,
     /// `Some(front)` while filming.
@@ -45,7 +45,6 @@ pub struct ReceiveView {
     pub phones: Vec<Phone>,
     pub outputs: Vec<Output>,
     pub output: Option<Output>,
-    pub gain_db: i32,
     pub camera_url: Option<String>,
     /// The phone is playing through the speakers right now.
     pub listening: bool,
@@ -62,6 +61,8 @@ pub struct Phone {
     pub approved: bool,
     pub live: bool,
     pub muted: bool,
+    /// Older phones don't say.
+    pub tuning: Option<Tuning>,
     pub latency_ms: u32,
 }
 
@@ -99,7 +100,6 @@ struct Inner {
     trouble: Mutex<Option<String>>,
     /// Nobody is looking at a hidden window, so don't decode or animate for it.
     visible: AtomicBool,
-    gain: Gain,
     listen: AtomicBool,
     /// The list of audio devices is out of date.
     stale: AtomicBool,
@@ -152,7 +152,6 @@ impl Engine {
         let engine = Engine {
             inner: Arc::new(Inner {
                 view: Mutex::new(blank(sends)),
-                gain: Gain::new(settings.gain_db),
                 store,
                 role: Mutex::default(),
                 ui: Mutex::new(Some(ui)),
@@ -274,24 +273,27 @@ impl Engine {
         self.inner.bell.ring();
     }
 
-    /// Makes this device's microphone louder before it's sent.
-    pub fn nudge_boost(&self, by: i32) {
-        self.inner.store.update(|s| s.boost_db = (s.boost_db + by).clamp(0, 36));
-        let db = self.inner.store.get().boost_db;
-        if let Some(s) = self.sender() {
-            s.set_boost(db);
+    /// Changes a phone's microphone, or this device's own without one.
+    pub fn tune(&self, phone: Option<u32>, change: impl FnOnce(&mut Tuning)) {
+        match phone {
+            None => {
+                if let Some(s) = self.sender() {
+                    s.tune(change);
+                    self.sending(|s| s.send_tuning());
+                }
+            }
+            Some(session) => {
+                if let Some(p) = self.host().and_then(|h| h.sources().into_iter().find(|s| s.session == session)) {
+                    p.tune(change);
+                    std::thread::spawn(move || p.send_tuning());
+                }
+            }
         }
         self.inner.bell.ring();
     }
 
     pub fn set_patience(&self, seconds: u32) {
         self.inner.store.update(|s| s.patience = seconds);
-        self.inner.bell.ring();
-    }
-
-    pub fn nudge_gain(&self, by: i32) {
-        self.inner.store.update(|s| s.gain_db = (s.gain_db + by).clamp(-12, 24));
-        self.inner.gain.set_db(self.inner.store.get().gain_db);
         self.inner.bell.ring();
     }
 
@@ -445,7 +447,8 @@ impl Work {
             *e.inner.camera.lock().unwrap() = None;
         }
 
-        let patience = e.inner.store.get().patience();
+        let settings = e.inner.store.get();
+        let patience = settings.patience();
         #[cfg(target_os = "android")]
         {
             let company = self.live || matches!(status.phase, Phase::Pairing { .. });
@@ -516,8 +519,8 @@ impl Work {
         View::Send(SendView {
             status,
             muted: e.inner.muted.load(Relaxed),
-            boost_db: e.inner.store.get().boost_db,
-            patience: e.inner.store.get().patience,
+            tuning: settings.tuning,
+            patience: settings.patience,
             camera: self.camera.as_ref().map(|c| c.front),
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
@@ -537,6 +540,7 @@ impl Work {
                 approved: s.approved(),
                 live: s.live(),
                 muted: s.muted(),
+                tuning: s.tuning(),
                 // Rounded so the number (and the window) isn't redrawn every second.
                 latency_ms: (s.latency_ms() / 5.0).round() as u32 * 5,
             })
@@ -569,7 +573,7 @@ impl Work {
             self.speaker = None;
             let all = devices.get_or_insert_with(output::devices);
             if let Some(d) = want.and_then(|id| output::pick(all, Some(&id))) {
-                match Speaker::open(&d, e.inner.gain.clone(), h.mixer()) {
+                match Speaker::open(&d, h.mixer()) {
                     Ok(s) => self.speaker = Some(s),
                     Err(why) => trouble = Some(format!("Couldn't play into {}: {why}", d.name())),
                 }
@@ -590,7 +594,7 @@ impl Work {
             // Follows along when headphones are plugged in.
             if self.ear.as_ref().is_none_or(|s| s.lost() || to.is_some_and(|d| d.id() != s.device)) {
                 self.ear = None;
-                match to.ok_or("there are no speakers".to_owned()).and_then(|d| Speaker::open(d, e.inner.gain.clone(), h.ear())) {
+                match to.ok_or("there are no speakers".to_owned()).and_then(|d| Speaker::open(d, h.ear())) {
                     Ok(s) => self.ear = Some(s),
                     Err(why) => {
                         e.inner.listen.store(false, Relaxed);
@@ -615,7 +619,6 @@ impl Work {
             phones,
             outputs: self.outputs.clone(),
             output,
-            gain_db: settings.gain_db,
             camera_url,
             listening: self.ear.is_some(),
             can_add_mic: self.can_add_mic(),
@@ -648,7 +651,7 @@ impl Engine {
 fn blank(sends: bool) -> View {
     if sends {
         let status = Status { phase: Phase::Searching, nearby: vec![], error: None };
-        View::Send(SendView { status, muted: false, boost_db: 0, patience: 30, camera: None, trouble: None })
+        View::Send(SendView { status, muted: false, tuning: Tuning::default(), patience: 30, camera: None, trouble: None })
     } else {
         View::Receive(ReceiveView::default())
     }

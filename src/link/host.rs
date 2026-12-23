@@ -2,7 +2,7 @@
 
 use super::discovery::Beacon;
 use super::secure::{self, Channel, HEADER, Me, Msg};
-use super::{FRAME, Notify, STREAM_PORT};
+use super::{FRAME, Notify, STREAM_PORT, Tuning};
 use crate::audio::jitter::Jitter;
 use crate::store::Store;
 use std::io;
@@ -30,6 +30,7 @@ pub struct Source {
     ours: AtomicBool,
     theirs: AtomicBool,
     muted: AtomicBool,
+    tuning: Mutex<Option<Tuning>>,
     peak: AtomicU32,
 }
 
@@ -45,6 +46,26 @@ impl Source {
 
     pub fn muted(&self) -> bool {
         self.muted.load(Relaxed)
+    }
+
+    /// `None` until the phone says so.
+    pub fn tuning(&self) -> Option<Tuning> {
+        *self.tuning.lock().unwrap()
+    }
+
+    /// Shows right away. [`Source::send_tuning`] tells the phone.
+    pub fn tune(&self, change: impl FnOnce(&mut Tuning)) {
+        if let Some(t) = &mut *self.tuning.lock().unwrap() {
+            change(t);
+            *t = t.limited();
+        }
+    }
+
+    /// Can wait on the network.
+    pub fn send_tuning(&self) {
+        if let Some(t) = self.tuning() {
+            let _ = self.channel.send(&Msg::Tuning(t));
+        }
     }
 
     pub fn latency_ms(&self) -> f32 {
@@ -265,6 +286,7 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
         ours: AtomicBool::new(known),
         theirs: AtomicBool::new(false),
         muted: AtomicBool::new(false),
+        tuning: Mutex::default(),
         peak: AtomicU32::new(0),
     });
     {
@@ -301,6 +323,7 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
                 source.jitter.lock().unwrap().muted = m;
                 source.ear.lock().unwrap().muted = m;
             }
+            Msg::Tuning(t) => *source.tuning.lock().unwrap() = Some(t),
             Msg::Video(last, part) if source.live() => {
                 if jpeg.len() + part.len() > MAX_JPEG {
                     return Err(io::Error::other("camera frame too large"));

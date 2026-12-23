@@ -117,13 +117,44 @@ fn boosting_the_microphone_makes_it_louder() {
     s.connect(addr);
     pair(&h, &s);
     let level = |db| {
-        s.set_boost(db);
+        s.tune(|t| t.boost_db = db);
         rms(&talk(&h, &s, 1000)[RATE as usize / 2..])
     };
     assert!((level(0) - 0.354).abs() < 0.02);
     // Would be far over full scale, so it has to be held back.
     let loud = level(24);
     assert!(loud > 0.8 && loud <= 1.0, "{loud}");
+}
+
+#[test]
+fn both_ends_agree_on_how_the_microphone_sounds() {
+    let (desk, phone) = (Store::in_memory(), Store::in_memory());
+    let (h, addr) = host(&desk);
+    phone.update(|s| s.tuning.boost_db = 9);
+    let s = Sender::start(phone.clone(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    let source = h.sources()[0].clone();
+    let shown = || source.tuning().unwrap_or_default();
+    wait("the phone's settings", || shown().boost_db == 9);
+    source.tune(|t| t.denoise = 2);
+    source.send_tuning();
+    wait("the computer's change", || phone.get().tuning == shown() && shown().denoise == 2);
+    s.tune(|t| t.boost_db = 100);
+    s.send_tuning();
+    wait("the phone's change", || shown().boost_db == 36 && shown().denoise == 2);
+}
+
+#[test]
+fn cleaned_up_sound_still_flows() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    s.tune(|t| t.denoise = 1);
+    // A steady tone counts as noise, so it's mostly gone, but never all of it at this strength.
+    let left = rms(&talk(&h, &s, 1500)[RATE as usize..]);
+    assert!(left > 0.05 && left < 0.36, "{left}");
 }
 
 #[test]

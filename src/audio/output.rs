@@ -4,8 +4,6 @@
 use crate::link::RATE;
 use rune::{AudioOutput, AudioOutputDevice, AudioOutputSpec, AudioOutputState, SampleFormat};
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Playback side of the loopback drivers people actually install, lowercase.
 const CABLES: [&str; 7] = ["voxlan", "unitra virtual audio cable", "blackhole", "cable input", "vb-cable", "voicemeeter input", "loopback audio"];
@@ -41,38 +39,18 @@ pub fn speakers(all: &[AudioOutputDevice]) -> Option<&AudioOutputDevice> {
     audible().find(|d| d.is_default()).or_else(|| audible().next())
 }
 
-/// Linear gain, shared with the audio thread.
-#[derive(Clone)]
-pub struct Gain(Arc<AtomicU32>);
-
-impl Gain {
-    pub fn new(db: i32) -> Gain {
-        let g = Gain(Arc::default());
-        g.set_db(db);
-        g
-    }
-
-    pub fn set_db(&self, db: i32) {
-        self.0.store(10f32.powf(db as f32 / 20.0).to_bits(), Relaxed);
-    }
-
-    pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Relaxed))
-    }
-}
-
 pub struct Speaker {
     out: AudioOutput,
     pub device: String,
 }
 
 impl Speaker {
-    pub fn open(device: &AudioOutputDevice, gain: Gain, mix: impl Fn(&mut [f32]) + Send + Sync + 'static) -> Result<Speaker, String> {
+    pub fn open(device: &AudioOutputDevice, mix: impl Fn(&mut [f32]) + Send + Sync + 'static) -> Result<Speaker, String> {
         let spec = AudioOutputSpec::new(SampleFormat::F32, RATE, 2)
             .device_id(device.id())
             .app_name("voxlan")
             .stream_name("Phone microphone")
-            .on_render(move |stereo, _| render(stereo, gain.get(), &mix));
+            .on_render(move |stereo, _| render(stereo, &mix));
         let out = AudioOutput::open(spec).map_err(|e| e.to_string())?;
         out.play();
         Ok(Speaker { out, device: device.id().to_owned() })
@@ -83,14 +61,14 @@ impl Speaker {
     }
 }
 
-fn render(stereo: &mut [f32], gain: f32, mix: &impl Fn(&mut [f32])) -> usize {
+fn render(stereo: &mut [f32], mix: &impl Fn(&mut [f32])) -> usize {
     thread_local!(static MONO: RefCell<Vec<f32>> = const { RefCell::new(vec![]) });
     MONO.with_borrow_mut(|mono| {
         mono.clear();
         mono.resize(stereo.len() / 2, 0.0);
         mix(mono);
         for (lr, m) in stereo.as_chunks_mut::<2>().0.iter_mut().zip(&*mono) {
-            lr.fill(soften(m * gain));
+            lr.fill(soften(*m));
         }
         mono.len()
     })
@@ -122,17 +100,6 @@ mod tests {
     }
 
     #[test]
-    fn turning_it_up_makes_it_louder_but_never_too_loud() {
-        let play = |db: i32, level: f32| {
-            let mut out = [0.0; 4];
-            render(&mut out, Gain::new(db).get(), &|mono: &mut [f32]| mono.fill(level));
-            out[0]
-        };
-        assert!((play(12, 0.05) / play(0, 0.05) - 3.98).abs() < 0.01);
-        assert!(play(24, 1.0) <= 1.0 && play(24, -1.0) >= -1.0);
-    }
-
-    #[test]
     fn names_the_microphone_to_look_for() {
         assert_eq!(mic_name("voxlan (Unitra Virtual Audio Cable)"), "voxlan");
         assert_eq!(mic_name("CABLE Input (VB-Audio Virtual Cable)"), "CABLE Output (VB-Audio Virtual Cable)");
@@ -149,7 +116,7 @@ mod tests {
     #[test]
     fn loud_input_never_clips_past_full_scale() {
         let mut out = [0.0; 8];
-        assert_eq!(render(&mut out, 8.0, &|m: &mut [f32]| m.fill(0.5)), 4);
+        assert_eq!(render(&mut out, &|m: &mut [f32]| m.fill(4.0)), 4);
         assert!(out.iter().all(|s| *s > 0.95 && *s <= 1.0));
         assert_eq!(soften(0.5), 0.5);
     }

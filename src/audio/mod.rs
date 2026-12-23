@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 pub mod aaudio;
 pub mod capture;
+pub mod denoise;
 #[cfg(target_os = "macos")]
 pub mod driver;
 #[cfg(windows)]

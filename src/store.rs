@@ -1,5 +1,6 @@
 //! What survives a restart: this device's key, who it trusts, and a few preferences.
 
+use crate::link::Tuning;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,9 +29,8 @@ pub struct Settings {
     pub sends: Option<bool>,
     /// Output device id. `None` looks for a virtual cable.
     pub output: Option<String>,
-    pub gain_db: i32,
-    /// For the microphone, when sending.
-    pub boost_db: i32,
+    #[serde(flatten)]
+    pub tuning: Tuning,
     /// Seconds a phone stays open without a computer. Zero is forever.
     pub patience: u32,
 }
@@ -38,7 +38,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let (secret, public) = crate::link::secure::keypair();
-        Settings { secret, public, trusted: vec![], sends: None, output: None, gain_db: 0, boost_db: 0, patience: 30 }
+        Settings { secret, public, trusted: vec![], sends: None, output: None, tuning: Tuning::default(), patience: 30 }
     }
 }
 
@@ -176,5 +176,23 @@ mod hex32 {
             *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(D::Error::custom)?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_older_versions_still_open() {
+        let old = Settings { patience: 0, ..Default::default() };
+        let mut json = serde_json::to_value(&old).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("denoise");
+        fields.insert("gain_db".into(), 3.into());
+        fields.insert("boost_db".into(), 6.into());
+        let new: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!((new.secret, new.patience), (old.secret, 0));
+        assert_eq!(new.tuning, Tuning { boost_db: 6, denoise: 0 });
     }
 }
