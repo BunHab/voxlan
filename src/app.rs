@@ -93,6 +93,10 @@ fn run(app: App<State>) {
     use std::cell::RefCell;
     thread_local!(static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) });
 
+    // Opening it again while it's in the tray brings that one back.
+    if !headless() && !rune::single_instance("app.voxlan") {
+        return;
+    }
     let handle = app.handle();
     app.keep_running()
         .release_gpu_when_closed()
