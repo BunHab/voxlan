@@ -98,8 +98,9 @@ fn run(app: App<State>) {
         return;
     }
     let handle = app.handle();
+    // Not release_gpu_when_closed: at this Rune revision, updates while the window is closed then
+    // trip an assertion and take the app down in debug builds.
     app.keep_running()
-        .release_gpu_when_closed()
         .on_ready(move |_| {
             if headless() || TRAY.with_borrow(Option::is_some) {
                 return;
