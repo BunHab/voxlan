@@ -1,0 +1,583 @@
+//! Runs the whole show off the UI thread, so audio keeps flowing with the window closed or the
+//! phone locked. The UI reads [`View`] and calls the methods on [`Engine`]; that's all it does.
+
+use crate::audio::capture::Mic;
+use crate::audio::output::{self, Gain, Speaker};
+use crate::camera::{Camera, web::Web};
+use crate::link::host::{Feed, Host};
+use crate::link::sender::{Phase, Sender, Status};
+use crate::link::{Notify, discovery};
+use crate::store::{Store, device_name};
+use rune::native_surface::{ByteFrame, Format};
+use rune::{Live, NativeSurface};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Phones send, computers receive, unless told otherwise.
+pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
+/// Phones may not turn the mic back on from the background, so leave it on through short gaps.
+const LINGER: Duration = Duration::from_secs(120);
+const METER: Duration = Duration::from_millis(50);
+
+/// Everything the window shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Send(SendView),
+    Receive(ReceiveView),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendView {
+    pub status: Status,
+    pub muted: bool,
+    /// `Some(front)` while filming.
+    pub camera: Option<bool>,
+    pub trouble: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReceiveView {
+    /// For typing in by hand when discovery is blocked.
+    pub address: String,
+    pub phones: Vec<Phone>,
+    pub outputs: Vec<Output>,
+    pub output: Option<Output>,
+    pub gain_db: i32,
+    pub camera_url: Option<String>,
+    pub trouble: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phone {
+    pub session: u32,
+    pub name: String,
+    pub code: String,
+    pub approved: bool,
+    pub live: bool,
+    pub muted: bool,
+    pub latency_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub cable: bool,
+}
+
+enum Role {
+    Send(Arc<Sender>),
+    Receive(Arc<Host>, Option<Arc<Web>>),
+}
+
+impl Role {
+    fn start(sends: bool, store: &Store, notify: &Notify) -> Result<Role, String> {
+        if sends {
+            return Ok(Role::Send(Arc::new(Sender::start(store.clone(), &device_name(), true, notify.clone()))));
+        }
+        let host = Host::start(store.clone(), &device_name(), true, notify.clone()).map_err(|e| format!("Couldn't open a port: {e}"))?;
+        let web = Web::start(host.feed()).ok().map(Arc::new);
+        Ok(Role::Receive(Arc::new(host), web))
+    }
+}
+
+struct Inner {
+    store: Store,
+    role: Mutex<Option<Role>>,
+    view: Mutex<View>,
+    ui: Mutex<Option<rune::Waker>>,
+    bell: Bell,
+    muted: AtomicBool,
+    camera: Mutex<Option<bool>>,
+    trouble: Mutex<Option<String>>,
+    /// Nobody is looking at a hidden window, so don't decode or animate for it.
+    visible: AtomicBool,
+    gain: Gain,
+}
+
+/// Wakes the engine's thread.
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<bool>,
+    cond: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        *self.rung.lock().unwrap() = true;
+        self.cond.notify_one();
+    }
+
+    fn wait(&self, limit: Duration) -> bool {
+        let (mut rung, _) = self.cond.wait_timeout_while(self.rung.lock().unwrap(), limit, |r| !*r).unwrap();
+        std::mem::take(&mut *rung)
+    }
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+    /// 0 to 1, already on a decibel scale.
+    pub level: Live<f32>,
+    /// The same, as a scale for the rings around the mic button.
+    pub glow: Live<f32>,
+    pub preview: NativeSurface,
+}
+
+impl Engine {
+    pub fn start(ui: rune::Waker) -> Engine {
+        let store = Store::open();
+        let settings = store.get();
+        let sends = settings.sends.unwrap_or(SENDS_BY_DEFAULT);
+        let engine = Engine {
+            inner: Arc::new(Inner {
+                view: Mutex::new(blank(sends)),
+                gain: Gain::new(settings.gain_db),
+                store,
+                role: Mutex::default(),
+                ui: Mutex::new(Some(ui)),
+                bell: Bell::default(),
+                muted: AtomicBool::new(false),
+                camera: Mutex::default(),
+                trouble: Mutex::default(),
+                visible: AtomicBool::new(true),
+            }),
+            level: Live::new(0.0),
+            glow: Live::new(glow(0.0)),
+            preview: NativeSurface::new(),
+        };
+        engine.inner.become_role(sends);
+        let e = engine.clone();
+        std::thread::Builder::new().name("voxlan-engine".into()).spawn(move || e.run()).expect("thread");
+        engine
+    }
+
+    pub fn view(&self) -> View {
+        self.inner.view.lock().unwrap().clone()
+    }
+
+    pub fn set_sends(&self, sends: bool) {
+        self.inner.store.update(|s| s.sends = Some(sends));
+        *self.inner.camera.lock().unwrap() = None;
+        *self.inner.view.lock().unwrap() = blank(sends);
+        self.inner.become_role(sends);
+        self.inner.bell.ring();
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.inner.visible.store(visible, Relaxed);
+        self.inner.bell.ring();
+    }
+
+    fn sender(&self) -> Option<Arc<Sender>> {
+        match &*self.inner.role.lock().unwrap() {
+            Some(Role::Send(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn host(&self) -> Option<Arc<Host>> {
+        match &*self.inner.role.lock().unwrap() {
+            Some(Role::Receive(h, _)) => Some(h.clone()),
+            _ => None,
+        }
+    }
+
+    /// Runs a command that may touch the network without holding up a frame.
+    fn sending(&self, f: impl FnOnce(&Sender) + Send + 'static) {
+        if let Some(s) = self.sender() {
+            let e = self.clone();
+            std::thread::spawn(move || {
+                f(&s);
+                e.inner.bell.ring();
+            });
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        let muted = !self.inner.muted.fetch_xor(true, Relaxed);
+        self.sending(move |s| s.set_muted(muted));
+        self.inner.bell.ring();
+    }
+
+    /// `None` turns it off; `Some(true)` is the side facing you.
+    pub fn set_camera(&self, camera: Option<bool>) {
+        *self.inner.camera.lock().unwrap() = camera;
+        *self.inner.trouble.lock().unwrap() = None;
+        self.inner.bell.ring();
+    }
+
+    pub fn pick(&self, id: [u8; 8]) {
+        self.sending(move |s| s.pick(id));
+    }
+
+    /// False if that isn't an address.
+    pub fn connect(&self, address: &str) -> bool {
+        let addr = discovery::parse_address(address);
+        if let Some(a) = addr {
+            self.sending(move |s| s.connect(a));
+        }
+        addr.is_some()
+    }
+
+    pub fn confirm_code(&self) {
+        self.sending(|s| s.approve());
+    }
+
+    pub fn disconnect(&self) {
+        self.sending(|s| s.disconnect());
+    }
+
+    pub fn search(&self) {
+        self.sending(|s| s.resume());
+    }
+
+    pub fn approve(&self, session: u32) {
+        if let Some(h) = self.host() {
+            std::thread::spawn(move || h.approve(session));
+        }
+    }
+
+    pub fn drop_phone(&self, session: u32) {
+        if let Some(h) = self.host() {
+            h.drop_source(session);
+        }
+    }
+
+    pub fn set_output(&self, id: Option<String>) {
+        self.inner.store.update(|s| s.output = id);
+        self.inner.bell.ring();
+    }
+
+    pub fn nudge_gain(&self, by: i32) {
+        self.inner.store.update(|s| s.gain_db = (s.gain_db + by).clamp(-12, 24));
+        self.inner.gain.set_db(self.inner.store.get().gain_db);
+        self.inner.bell.ring();
+    }
+
+    fn run(self) {
+        let mut work = Work::default();
+        let mut last_look = Instant::now() - Duration::from_secs(9);
+        loop {
+            let metering = work.live && self.inner.visible.load(Relaxed);
+            let rung = self.inner.bell.wait(if metering { METER } else { Duration::from_secs(1) });
+            if rung || last_look.elapsed() > Duration::from_secs(1) {
+                last_look = Instant::now();
+                let view = match (self.sender(), self.host()) {
+                    (Some(s), _) => work.send(&self, &s),
+                    (_, Some(h)) => work.receive(&self, &h),
+                    _ => self.view(),
+                };
+                self.show(view);
+            }
+            let peak = match (self.sender(), self.host()) {
+                (Some(s), _) => s.take_peak(),
+                (_, Some(h)) => h.sources().iter().map(|s| s.take_peak()).fold(0.0, f32::max),
+                _ => 0.0,
+            };
+            work.level = to_meter(peak).max(work.level * 0.75);
+            if work.level < 0.01 || !work.live {
+                work.level = 0.0;
+            }
+            if metering || !work.live {
+                self.level.set(work.level);
+                self.glow.set(glow(work.level));
+            }
+        }
+    }
+
+    fn show(&self, view: View) {
+        let mut shown = self.inner.view.lock().unwrap();
+        if *shown == view {
+            return;
+        }
+        // The user may have switched sides while this was being put together.
+        if std::mem::discriminant(&*shown) == std::mem::discriminant(&view) {
+            *shown = view;
+        }
+        drop(shown);
+        if let Some(w) = &*self.inner.ui.lock().unwrap() {
+            w();
+        }
+    }
+}
+
+impl Inner {
+    fn become_role(self: &Arc<Self>, sends: bool) {
+        let me = Arc::downgrade(self);
+        let notify: Notify = Arc::new(move || {
+            if let Some(me) = me.upgrade() {
+                me.bell.ring();
+            }
+        });
+        // The old one goes first: it holds the port the new one may want.
+        drop(self.role.lock().unwrap().take());
+        match Role::start(sends, &self.store, &notify) {
+            Ok(r) => {
+                if let Role::Send(s) = &r {
+                    s.set_muted(self.muted.load(Relaxed));
+                }
+                *self.role.lock().unwrap() = Some(r);
+                *self.trouble.lock().unwrap() = None;
+            }
+            Err(e) => *self.trouble.lock().unwrap() = Some(e),
+        }
+    }
+
+    fn complain(self: &Arc<Self>) -> Arc<dyn Fn(String) + Send + Sync> {
+        let me = Arc::downgrade(self);
+        Arc::new(move |e| {
+            if let Some(me) = me.upgrade() {
+                *me.trouble.lock().unwrap() = Some(e);
+                me.bell.ring();
+            }
+        })
+    }
+}
+
+/// Hardware the engine's thread owns, opened only while there's a use for it.
+#[derive(Default)]
+struct Work {
+    mic: Option<Mic>,
+    /// When the mic refused to start, so we don't hammer it.
+    mic_failed: Option<Instant>,
+    camera: Option<Camera>,
+    speaker: Option<Speaker>,
+    previewing: Arc<AtomicBool>,
+    last_live: Option<Instant>,
+    live: bool,
+    level: f32,
+    outputs: Vec<Output>,
+    outputs_at: Option<Instant>,
+    address: String,
+}
+
+impl Work {
+    fn send(&mut self, e: &Engine, s: &Arc<Sender>) -> View {
+        self.speaker = None;
+        let status = s.status();
+        self.live = matches!(status.phase, Phase::Live { .. });
+        if self.live {
+            self.last_live = Some(Instant::now());
+        } else {
+            *e.inner.camera.lock().unwrap() = None;
+        }
+
+        let wanted = self.live || (status.phase != Phase::Idle && self.last_live.is_some_and(|t| t.elapsed() < LINGER));
+        if !wanted {
+            self.mic = None;
+            self.mic_failed = None;
+        } else if self.live && self.mic.is_none() && self.mic_failed.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            let to = Arc::downgrade(s);
+            let push = Arc::new(move |pcm: &[f32]| {
+                if let Some(s) = to.upgrade() {
+                    s.push_audio(pcm);
+                }
+            });
+            match Mic::start(push, e.inner.complain()) {
+                Ok(m) => {
+                    self.mic = Some(m);
+                    self.mic_failed = None;
+                }
+                Err(why) => {
+                    self.mic_failed = Some(Instant::now());
+                    *e.inner.trouble.lock().unwrap() = Some(why);
+                }
+            }
+        }
+
+        let want = *e.inner.camera.lock().unwrap();
+        if self.camera.as_ref().map(|c| c.front) != want {
+            self.camera = None;
+            match want {
+                None => s.camera_off(),
+                Some(front) => {
+                    s.camera_on();
+                    let to = Arc::downgrade(s);
+                    let push = Arc::new(move |jpeg: &[u8]| {
+                        if let Some(s) = to.upgrade() {
+                            s.push_jpeg(jpeg);
+                        }
+                    });
+                    let complain = e.inner.complain();
+                    let inner = Arc::downgrade(&e.inner);
+                    let fail = Arc::new(move |why| {
+                        if let Some(i) = inner.upgrade() {
+                            *i.camera.lock().unwrap() = None;
+                        }
+                        complain(why);
+                    });
+                    match Camera::start(front, push, fail.clone()) {
+                        Ok(c) => self.camera = Some(c),
+                        Err(why) => {
+                            s.camera_off();
+                            fail(why);
+                        }
+                    }
+                }
+            }
+        }
+        View::Send(SendView {
+            status,
+            muted: e.inner.muted.load(Relaxed),
+            camera: self.camera.as_ref().map(|c| c.front),
+            trouble: e.inner.trouble.lock().unwrap().clone(),
+        })
+    }
+
+    fn receive(&mut self, e: &Engine, h: &Arc<Host>) -> View {
+        self.mic = None;
+        self.camera = None;
+        self.last_live = None;
+        let phones: Vec<Phone> = h
+            .sources()
+            .iter()
+            .map(|s| Phone {
+                session: s.session,
+                name: s.name.clone(),
+                code: s.code.clone(),
+                approved: s.approved(),
+                live: s.live(),
+                muted: s.muted(),
+                // Rounded so the number (and the window) isn't redrawn every second.
+                latency_ms: (s.latency_ms() / 10.0).round() as u32 * 10,
+            })
+            .collect();
+        self.live = phones.iter().any(|p| p.live);
+
+        let settings = e.inner.store.get();
+        // Asking the system is slow-ish. Devices don't come and go that often.
+        let rested = self.outputs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(if self.live { 15 } else { 5 }));
+        let stale = rested && e.inner.visible.load(Relaxed) || self.outputs_at.is_none();
+        let lost = self.speaker.as_ref().is_some_and(Speaker::lost);
+        let mut devices = None;
+        if stale || lost || (self.live && self.speaker.is_none()) {
+            let all = output::devices();
+            self.outputs = all.iter().map(|d| to_output(d.id(), d.name())).collect();
+            self.outputs_at = Some(Instant::now());
+            self.address = lan_address().map(|a| a.to_string()).unwrap_or_default();
+            devices = Some(all);
+        }
+        let output = match &settings.output {
+            Some(id) if self.outputs.iter().any(|o| &o.id == id) => self.outputs.iter().find(|o| &o.id == id).cloned(),
+            _ => self.outputs.iter().find(|o| o.cable).cloned(),
+        };
+
+        let current = self.speaker.as_ref().map(|s| s.device.clone());
+        let want = output.as_ref().filter(|_| self.live).map(|o| o.id.clone());
+        let mut trouble = e.inner.trouble.lock().unwrap().clone();
+        if lost || current != want {
+            self.speaker = None;
+            let all = devices.unwrap_or_else(output::devices);
+            if let Some(d) = want.and_then(|id| output::pick(&all, Some(&id))) {
+                match Speaker::open(&d, e.inner.gain.clone(), h.mixer()) {
+                    Ok(s) => self.speaker = Some(s),
+                    Err(why) => trouble = Some(format!("Couldn't play into {}: {why}", d.name())),
+                }
+            }
+        }
+
+        let feed = h.feed();
+        let show = feed.on() && e.inner.visible.load(Relaxed);
+        if show && !self.previewing.swap(true, Relaxed) {
+            let (e, on) = (e.clone(), self.previewing.clone());
+            std::thread::spawn(move || preview(&e, &feed, &on));
+        } else if !show {
+            self.previewing.store(false, Relaxed);
+        }
+        let camera_url = h.feed().on().then(|| e.camera_url()).flatten();
+
+        View::Receive(ReceiveView {
+            address: self.address.clone(),
+            phones,
+            outputs: self.outputs.clone(),
+            output,
+            gain_db: settings.gain_db,
+            camera_url,
+            trouble,
+        })
+    }
+}
+
+impl Engine {
+    fn camera_url(&self) -> Option<String> {
+        match &*self.inner.role.lock().unwrap() {
+            Some(Role::Receive(_, Some(w))) => Some(w.url()),
+            _ => None,
+        }
+    }
+}
+
+fn blank(sends: bool) -> View {
+    if sends {
+        let status = Status { phase: Phase::Searching, nearby: vec![], error: None };
+        View::Send(SendView { status, muted: false, camera: None, trouble: None })
+    } else {
+        View::Receive(ReceiveView::default())
+    }
+}
+
+fn to_output(id: &str, name: &str) -> Output {
+    Output { id: id.into(), name: name.into(), cable: output::is_cable(name) }
+}
+
+fn preview(e: &Engine, feed: &Feed, on: &AtomicBool) {
+    let mut seen = 0;
+    let mut id = 0;
+    while on.load(Relaxed) && feed.on() {
+        let Some((n, jpeg)) = feed.next(seen, Duration::from_millis(500)) else { continue };
+        seen = n;
+        id += 1;
+        if let Some(f) = decode(&jpeg) {
+            let _ = e.preview.push_bytes(f, id);
+        }
+    }
+    e.preview.clear();
+    on.store(false, Relaxed);
+}
+
+fn decode(jpeg: &[u8]) -> Option<ByteFrame> {
+    let limits = rune_jpeg::DecodeLimits { max_width: 4096, max_height: 4096, ..Default::default() };
+    let d = rune_jpeg::decode_rgba8(jpeg, limits).ok()?;
+    Some(ByteFrame {
+        width: d.info.width,
+        height: d.info.height,
+        format: Format::Rgbx,
+        color: Default::default(),
+        planes: [d.pixels, vec![]],
+    })
+}
+
+/// The rings start out hidden behind the button.
+pub fn glow(level: f32) -> f32 {
+    0.6 + 0.4 * level
+}
+
+/// -50 dB to full scale becomes 0 to 1.
+fn to_meter(peak: f32) -> f32 {
+    ((20.0 * peak.max(1e-6).log10() + 50.0) / 50.0).clamp(0.0, 1.0)
+}
+
+/// The address other devices would use. Nothing is sent; this only asks the routing table.
+fn lan_address() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match s.local_addr().ok()? {
+        std::net::SocketAddr::V4(a) if !a.ip().is_loopback() && !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_meter_covers_speech() {
+        assert_eq!(to_meter(0.0), 0.0);
+        assert_eq!(to_meter(1.0), 1.0);
+        assert!((0.4..0.8).contains(&to_meter(0.05)));
+    }
+}
