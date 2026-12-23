@@ -276,7 +276,11 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k);
     let page = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("options").scroll(ScrollSpec::default()).child(line("Mode".into()).child(roles));
-    let View::Receive(v) = &s.view else { return page };
+    let v = match &s.view {
+        View::Receive(v) => v,
+        View::Send(v) if cfg!(any(target_os = "ios", target_os = "android", feature = "snap")) => return page.child(patience(v.patience, k)),
+        View::Send(_) => return page,
+    };
 
     let options: Vec<SelectOption> = v.outputs.iter().map(|o| SelectOption::new(o.id.clone(), o.name.clone())).collect();
     let picker = Select::options("output", options)
@@ -294,6 +298,18 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         page = page.child(line(p.name.clone()).key(format!("bye-{session}")).child(bye));
     }
     page
+}
+
+/// How long a phone waits for a computer before it quits.
+fn patience(now: u32, k: &Kit) -> El {
+    const CHOICES: [u32; 4] = [30, 5 * 60, 30 * 60, 0];
+    let pick = SegmentedControl::new(&["30 s", "5 min", "30 min", "Never"], CHOICES.iter().position(|c| *c == now))
+        .label("Close without a computer after")
+        .width(None)
+        .on_pick(|s: &mut State, i, _| s.run(|e| e.set_patience(CHOICES[i])))
+        .build(k);
+    let label = text("Close without a computer after").font(k.ty.body.clone()).color(k.c.text_base);
+    col().w_full().pt(14.0).gap(12.0).child(label).child(pick)
 }
 
 // ---- Sending ----

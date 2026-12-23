@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import java.lang.ref.WeakReference
+import kotlin.system.exitProcess
 
 /** What `src/android.rs` talks to. Its calls come from any thread and get moved to the main one. */
 object Phone {
@@ -29,6 +30,10 @@ object Phone {
         private set
     private var wantsCamera: Boolean? = null
     private var camera: Camera? = null
+    /** Milliseconds voxlan stays open from here, unless something happens. Negative is forever. */
+    var quitIn = -1L
+        private set
+    private val quit = Runnable { quit() }
 
     @JvmStatic private external fun attach(dir: String, name: String)
     @JvmStatic external fun audio(samples: FloatArray, len: Int)
@@ -69,8 +74,28 @@ object Phone {
         camera = null
     }
 
+    @JvmStatic fun quitIn(limit: Long) = post {
+        quitIn = limit
+        stay()
+        MicService.current?.rest()
+    }
+
+    /** Someone is using the app, or it just lost its computer: start counting from here. */
+    fun stay() {
+        main.removeCallbacks(quit)
+        if (quitIn >= 0) main.postDelayed(quit, quitIn)
+    }
+
+    private fun quit() {
+        // Still reading Android's questions.
+        if (app.checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return stay()
+        activity.get()?.finishAndRemoveTask()
+        MicService.current?.quit() ?: exitProcess(0)
+    }
+
     /** The app is on screen, which is the one time Android lets a microphone service start. */
     fun shown() {
+        stay()
         if (app.checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) runMic() else answered(ASK_MIC, false)
     }
 
@@ -79,6 +104,7 @@ object Phone {
     }
 
     fun answered(request: Int, granted: Boolean) {
+        stay()
         when (request) {
             ASK_MIC -> if (granted) runMic() else if (wantsMic) failed(false, "voxlan can't hear you without the microphone permission.")
             ASK_CAMERA -> if (granted) runCamera() else if (wantsCamera != null) failed(true, "The camera permission is off.")

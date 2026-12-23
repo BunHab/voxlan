@@ -17,10 +17,6 @@ use std::time::{Duration, Instant};
 
 /// Phones send, computers receive, unless told otherwise.
 pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
-/// An iPhone only keeps running in the background while the mic is on, so leave it on while the
-/// computer is away for a bit: a restart, or a walk out of Wi-Fi range. Android has a service
-/// for that, and a computer can start its mic again whenever.
-const LINGER: Duration = Duration::from_secs(if cfg!(target_os = "ios") { 600 } else { 0 });
 const METER: Duration = Duration::from_millis(50);
 
 /// Everything the window shows.
@@ -35,6 +31,8 @@ pub struct SendView {
     pub status: Status,
     pub muted: bool,
     pub boost_db: i32,
+    /// See [`crate::store::Settings::patience`].
+    pub patience: u32,
     /// `Some(front)` while filming.
     pub camera: Option<bool>,
     pub trouble: Option<String>,
@@ -286,6 +284,11 @@ impl Engine {
         self.inner.bell.ring();
     }
 
+    pub fn set_patience(&self, seconds: u32) {
+        self.inner.store.update(|s| s.patience = seconds);
+        self.inner.bell.ring();
+    }
+
     pub fn nudge_gain(&self, by: i32) {
         self.inner.store.update(|s| s.gain_db = (s.gain_db + by).clamp(-12, 24));
         self.inner.gain.set_db(self.inner.store.get().gain_db);
@@ -420,6 +423,9 @@ struct Work {
     previewing: Arc<AtomicBool>,
     last_live: Option<Instant>,
     live: bool,
+    /// What Android was last told about quitting.
+    #[cfg(target_os = "android")]
+    quit_in: Option<Option<Duration>>,
     level: f32,
     outputs: Vec<Output>,
     outputs_at: Option<Instant>,
@@ -439,7 +445,21 @@ impl Work {
             *e.inner.camera.lock().unwrap() = None;
         }
 
-        let wanted = self.live || (status.phase != Phase::Idle && self.last_live.is_some_and(|t| t.elapsed() < LINGER));
+        let patience = e.inner.store.get().patience();
+        #[cfg(target_os = "android")]
+        {
+            let company = self.live || matches!(status.phase, Phase::Pairing { .. });
+            let quit_in = Some(patience).filter(|_| !company).flatten();
+            if self.quit_in != Some(quit_in) {
+                self.quit_in = Some(quit_in);
+                crate::android::quit_in(quit_in);
+            }
+        }
+
+        // An iPhone only keeps running in the background while the mic is on, so leave it on while
+        // the computer is away for a bit. Android has a service for that.
+        let lingers = cfg!(target_os = "ios") && status.phase != Phase::Idle;
+        let wanted = self.live || (lingers && self.last_live.is_some_and(|t| patience.is_none_or(|p| t.elapsed() < p)));
         if !wanted {
             self.mic = None;
             self.mic_failed = None;
@@ -497,6 +517,7 @@ impl Work {
             status,
             muted: e.inner.muted.load(Relaxed),
             boost_db: e.inner.store.get().boost_db,
+            patience: e.inner.store.get().patience,
             camera: self.camera.as_ref().map(|c| c.front),
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
@@ -627,7 +648,7 @@ impl Engine {
 fn blank(sends: bool) -> View {
     if sends {
         let status = Status { phase: Phase::Searching, nearby: vec![], error: None };
-        View::Send(SendView { status, muted: false, boost_db: 0, camera: None, trouble: None })
+        View::Send(SendView { status, muted: false, boost_db: 0, patience: 30, camera: None, trouble: None })
     } else {
         View::Receive(ReceiveView::default())
     }

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Set by the Android host before the app starts; everywhere else it is derived from the env.
 pub static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -30,12 +31,21 @@ pub struct Settings {
     pub gain_db: i32,
     /// For the microphone, when sending.
     pub boost_db: i32,
+    /// Seconds a phone stays open without a computer. Zero is forever.
+    pub patience: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let (secret, public) = crate::link::secure::keypair();
-        Settings { secret, public, trusted: vec![], sends: None, output: None, gain_db: 0, boost_db: 0 }
+        Settings { secret, public, trusted: vec![], sends: None, output: None, gain_db: 0, boost_db: 0, patience: 30 }
+    }
+}
+
+impl Settings {
+    /// `None` is forever.
+    pub fn patience(&self) -> Option<Duration> {
+        (self.patience > 0).then(|| Duration::from_secs(self.patience.into()))
     }
 }
 

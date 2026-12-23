@@ -22,7 +22,7 @@ import kotlin.system.exitProcess
 /**
  * Keeps voxlan alive while it's minimized or the phone sleeps. Android only lets the microphone
  * open for a service that was started on screen, so this starts with the app and stays until
- * quit. It only listens while a computer is connected.
+ * quit, see [Phone.quitIn]. It only listens while a computer is connected.
  */
 class MicService : Service() {
     @Volatile private var recording: Thread? = null
@@ -76,9 +76,9 @@ class MicService : Service() {
         getSystemService(NotificationManager::class.java).notify(1, notification())
     }
 
-    /** Stays awake a while longer to find the computer again. After that it looks whenever the phone wakes up. */
+    /** Stays awake long enough to find the computer again, or to quit if it's gone. After that it looks whenever the phone wakes up. */
     fun rest() {
-        if (recording == null) wake.acquire(10 * 60 * 1000L)
+        if (recording == null) wake.acquire(if (Phone.quitIn >= 0) Phone.quitIn + 30_000 else 10 * 60_000L)
     }
 
     override fun onDestroy() {
@@ -92,7 +92,7 @@ class MicService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) = quit()
 
     /** Exiting hangs up, so the computer knows right away. */
-    private fun quit() {
+    fun quit() {
         stopSelf()
         exitProcess(0)
     }

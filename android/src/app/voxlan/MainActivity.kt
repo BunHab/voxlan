@@ -15,6 +15,8 @@ class MainActivity : RuneActivity() {
         Phone.shown()
     }
 
+    override fun onUserInteraction() = Phone.stay()
+
     override fun onStop() {
         super.onStop()
         Phone.hidden()

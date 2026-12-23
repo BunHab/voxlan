@@ -8,6 +8,7 @@ use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// `Phone` has to be looked up on a Java thread, so it's kept from the first call in.
 static PHONE: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
@@ -32,6 +33,11 @@ pub fn start_camera(front: bool, push: OnJpeg, fail: OnError) -> Result<(), Stri
 pub fn stop_camera() {
     *CAMERA.lock().unwrap() = None;
     let _ = call("stopCamera", "()V", &[]);
+}
+
+/// Quits once nothing has happened for that long. `None` calls it off.
+pub fn quit_in(limit: Option<Duration>) {
+    let _ = call("quitIn", "(J)V", &[JValue::Long(limit.map_or(-1, |d| d.as_millis() as i64))]);
 }
 
 fn call(method: &str, sig: &str, args: &[JValue]) -> Result<(), String> {

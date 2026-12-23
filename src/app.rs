@@ -162,7 +162,7 @@ mod scene {
     }
 
     pub fn sending(phase: Phase) -> View {
-        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, boost_db: 6, camera: None, trouble: None })
+        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, boost_db: 6, patience: 30, camera: None, trouble: None })
     }
 
     pub fn receiving(phones: Vec<Phone>) -> ReceiveView {
@@ -228,6 +228,10 @@ const SCENES: &[Scene] = &[
         if let View::Send(v) = &mut s.view {
             v.muted = true;
         }
+    }),
+    ("phone-settings", |s| {
+        s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
+        s.settings = true;
     }),
     ("phone-choose", |s| {
         s.view = scene::sending(Phase::Searching);
