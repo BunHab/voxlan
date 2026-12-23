@@ -1,0 +1,251 @@
+use crate::engine::{Engine, Output, Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View, glow};
+use crate::link::discovery::Found;
+use crate::link::sender::{Phase, Status};
+use crate::view;
+use rune::{App, AppSpec, Live, NativeSurface, TextEdit, Tx};
+use rune_kit::SelectState;
+
+pub struct State {
+    /// Absent in headless snapshots.
+    pub engine: Option<Engine>,
+    pub view: View,
+    pub level: Live<f32>,
+    pub glow: Live<f32>,
+    pub preview: NativeSurface,
+    pub outputs: SelectState,
+    /// The "type an address" field, while it's open.
+    pub address: Option<TextEdit>,
+    pub bad_address: bool,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            engine: None,
+            view: scene::waiting(),
+            level: Live::new(0.0),
+            glow: Live::new(0.0),
+            preview: NativeSurface::new(),
+            outputs: SelectState::new(),
+            address: None,
+            bad_address: false,
+        }
+    }
+
+    pub fn run(&self, f: impl FnOnce(&Engine)) {
+        if let Some(e) = &self.engine {
+            f(e);
+        }
+    }
+
+    pub fn connect_typed(&mut self) {
+        let Some(edit) = &self.address else { return };
+        let typed = edit.text.to_string();
+        let ok = self.engine.as_ref().is_some_and(|e| e.connect(&typed));
+        self.bad_address = !ok;
+        if ok {
+            self.address = None;
+        }
+    }
+}
+
+pub fn start() {
+    let app = App::new(AppSpec::<State> {
+        setup: Some(|s, wake| {
+            if headless() {
+                return;
+            }
+            let e = Engine::start(wake);
+            s.view = e.view();
+            s.level = e.level.clone();
+            s.glow = e.glow.clone();
+            s.preview = e.preview.clone();
+            s.engine = Some(e);
+        }),
+        poll: Some(poll),
+        min_size: Some((360.0, 480.0)),
+        scenes: SCENES,
+        ..AppSpec::new("voxlan", (400.0, 620.0), State::new, view::view)
+    })
+    .app_id("app.voxlan")
+    .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)));
+    run(app);
+}
+
+fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
+    let Some(e) = &s.engine else { return false };
+    let now = e.view();
+    let changed = now != s.view;
+    s.view = now;
+    changed
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn run(app: App<State>) {
+    app.run();
+}
+
+/// Closing the window leaves voxlan in the tray, still passing the mic along.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn run(app: App<State>) {
+    use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+    use std::cell::RefCell;
+    thread_local!(static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) });
+
+    let handle = app.handle();
+    app.keep_running()
+        .release_gpu_when_closed()
+        .on_ready(move |_| {
+            if headless() || TRAY.with_borrow(Option::is_some) {
+                return;
+            }
+            let menu = vec![TrayItem::action("open", "Open voxlan"), TrayItem::Separator, TrayItem::action("quit", "Quit")];
+            let icon = TrayIcon::rgba(TRAY_SIZE, TRAY_SIZE, tray_pixels()).template(true);
+            let handle = handle.clone();
+            let tray = Tray::new(TraySpec::new("app.voxlan", "voxlan", icon).tooltip("voxlan").menu(menu), move |event| match event {
+                TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+                TrayEvent::Menu(_) | TrayEvent::Activate { .. } => handle.open(),
+                _ => {}
+            });
+            match tray {
+                Ok(t) => TRAY.set(Some(t)),
+                Err(e) => eprintln!("voxlan: no tray: {e}"),
+            }
+        })
+        // Without a tray there'd be no way back in, so then closing quits as usual.
+        .on_close(|_, tx| {
+            if TRAY.with_borrow(Option::is_none) {
+                tx.quit();
+            }
+        })
+        .run();
+}
+
+fn headless() -> bool {
+    std::env::args().any(|a| ["--snap", "--tree", "--script", "--list-scenes"].contains(&a.as_str()))
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const TRAY_SIZE: u32 = 36;
+
+/// Three sound bars. Not worth shipping a PNG for.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn tray_pixels() -> Vec<u8> {
+    let mut px = vec![0; (TRAY_SIZE * TRAY_SIZE * 4) as usize];
+    for (x0, half) in [(6, 6), (15, 13), (24, 8)] {
+        for y in 18 - half..18 + half {
+            for x in x0..x0 + 6 {
+                // Knock the corners off.
+                let edge = (x == x0 || x == x0 + 5) && (y == 18 - half || y == 17 + half);
+                px[((y * TRAY_SIZE + x) * 4 + 3) as usize] = if edge { 90 } else { 255 };
+            }
+        }
+    }
+    px
+}
+
+/// Made-up states for looking at the UI without a second device: `--snap out.png --scene live`.
+mod scene {
+    use super::*;
+
+    pub fn waiting() -> View {
+        if SENDS_BY_DEFAULT { sending(Phase::Searching) } else { View::Receive(receiving(vec![])) }
+    }
+
+    pub fn sending(phase: Phase) -> View {
+        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, camera: None, trouble: None })
+    }
+
+    pub fn receiving(phones: Vec<Phone>) -> ReceiveView {
+        let cable = Output { id: "bh".into(), name: "BlackHole 2ch".into(), cable: true };
+        let speakers = Output { id: "spk".into(), name: "MacBook Pro Speakers".into(), cable: false };
+        ReceiveView {
+            address: "192.168.1.20".into(),
+            phones,
+            outputs: vec![speakers, cable.clone()],
+            output: Some(cable),
+            ..Default::default()
+        }
+    }
+
+    pub fn phone(live: bool) -> Phone {
+        Phone { session: 1, name: "Pixel 9".into(), code: "482 193".into(), approved: live, live, muted: false, latency_ms: 40 }
+    }
+
+    pub fn desk() -> Found {
+        Found { id: [1; 8], name: "Studio PC".into(), addrs: vec![] }
+    }
+}
+
+type Scene = (&'static str, fn(&mut State));
+const SCENES: &[Scene] = &[
+    ("waiting", |s| s.view = View::Receive(scene::receiving(vec![]))),
+    ("pairing", |s| s.view = View::Receive(scene::receiving(vec![scene::phone(false)]))),
+    ("live", |s| {
+        s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
+        s.level.set(0.7);
+    }),
+    ("camera", |s| {
+        let mut v = scene::receiving(vec![scene::phone(true)]);
+        v.camera_url = Some("http://127.0.0.1:47802/camera".into());
+        s.view = View::Receive(v);
+        let _ = s.preview.push_bytes(rune::native_surface::synthetic(1280, 720, 3), 1);
+    }),
+    ("no-cable", |s| {
+        let mut v = scene::receiving(vec![]);
+        v.outputs.pop();
+        v.output = None;
+        s.view = View::Receive(v);
+    }),
+    ("phone-searching", |s| s.view = scene::sending(Phase::Searching)),
+    ("phone-pairing", |s| s.view = scene::sending(Phase::Pairing { name: "Studio PC".into(), code: "482 193".into(), ours: false })),
+    ("phone-live", |s| {
+        s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
+        s.glow.set(glow(0.6));
+    }),
+    ("phone-muted", |s| {
+        s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
+        if let View::Send(v) = &mut s.view {
+            v.muted = true;
+        }
+    }),
+    ("phone-choose", |s| {
+        s.view = scene::sending(Phase::Searching);
+        s.address = Some(TextEdit::new(""));
+        if let View::Send(v) = &mut s.view {
+            v.status.nearby = vec![scene::desk(), Found { id: [2; 8], name: "Living room Mac".into(), addrs: vec![] }];
+            v.status.error = Some("Studio PC didn't confirm the code.".into());
+        }
+    }),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn show(name: &str) -> Runtime<State> {
+        let mut s = State::new();
+        SCENES.iter().find(|(n, _)| *n == name).unwrap().1(&mut s);
+        let mut rt = Runtime::new(s, view::view, (390.0, 700.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn every_scene_lays_out() {
+        for (name, _) in SCENES {
+            show(name);
+        }
+    }
+
+    #[test]
+    fn a_bad_address_is_pointed_out() {
+        let mut rt = show("phone-choose");
+        let (x, y) = rt.find("connect").expect("connect button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.bad_address);
+    }
+}

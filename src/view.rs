@@ -1,0 +1,383 @@
+use crate::app::State;
+use crate::audio::output::mic_name;
+use crate::camera;
+use crate::engine::{Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
+use crate::link::sender::Phase;
+use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, TextInput};
+
+static MIC: Icon = Icon {
+    name: "mic",
+    view: 24.0,
+    body: r#"<rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"#,
+};
+static MIC_OFF: Icon = Icon {
+    name: "mic-off",
+    view: 24.0,
+    body: r#"<rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"#,
+};
+
+fn kit(dark: bool) -> Kit {
+    let c = Color::srgb;
+    Kit::from_palette(if dark {
+        PaletteSeed { bg: c(0x161412), fg: c(0xF3EFE9), accent: on_air_color() }
+    } else {
+        PaletteSeed { bg: c(0xF7F4EF), fg: c(0x1C1917), accent: on_air_color() }
+    })
+    .with_touch_controls(SENDS_BY_DEFAULT)
+}
+
+/// The one strong colour, and it only ever means "someone can hear you".
+fn on_air_color() -> Color {
+    Color::srgb(0xE8502E)
+}
+
+fn big(size: f32) -> TextStyle {
+    TextStyle::new(size, 600.0)
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = kit(cx.system_dark());
+    let [top, right, bottom, left] = cx.safe_area();
+    let mut layer = vec![];
+    let sends = matches!(s.view, View::Send(_));
+
+    let roles = SegmentedControl::new(&["Send", "Receive"], Some(!sends as usize))
+        .label("What this device does")
+        .on_pick(|s: &mut State, i, _| {
+            s.run(|e| e.set_sends(i == 0));
+            s.address = None;
+            if let Some(e) = &s.engine {
+                s.view = e.view();
+            }
+        })
+        .build(&k);
+    let header = row()
+        .w_full()
+        .items_center()
+        .child(text("voxlan").font(big(17.0)).color(k.c.text_base))
+        .child(el().grow(1.0))
+        .child(roles);
+
+    let body = match &s.view {
+        View::Send(v) => send(s, v, &k),
+        View::Receive(v) => receive(s, v, &k, &mut layer),
+    };
+    let page = col()
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .pt(18.0 + top)
+        .pr(20.0 + right)
+        .pb(20.0 + bottom.max(cx.keyboard_inset()))
+        .pl(20.0 + left)
+        .gap(16.0)
+        .child(header)
+        .child(body);
+    rune_kit::root(page, layer)
+}
+
+fn quiet(k: &Kit, s: impl Into<String>) -> El {
+    text(s.into()).font(k.ty.body.clone()).color(k.c.text_muted).wrap()
+}
+
+fn card(k: &Kit) -> El {
+    col().w_full().padding(16.0).gap(12.0).radius(14.0).fill(k.c.layer_01)
+}
+
+fn trouble(k: &Kit, why: &Option<String>) -> Option<El> {
+    why.as_ref().map(|w| Callout::danger().description(w.clone()).build(k).w_full())
+}
+
+/// The digits both people compare.
+fn code(k: &Kit, digits: &str) -> El {
+    text(digits.to_owned()).key("code").font(big(44.0).features("'tnum' 1")).color(k.c.text_base)
+}
+
+// ---- Receiving ----
+
+fn receive(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut page = col().w_full().grow(1.0).min_h(0.0).gap(12.0).key("receive").scroll(ScrollSpec::default());
+    page = page.children(trouble(k, &v.trouble));
+
+    if v.phones.is_empty() {
+        let hint = if v.address.is_empty() {
+            "This computer isn't on a network right now.".to_owned()
+        } else {
+            format!("It should connect by itself. If it doesn't, type in {}", v.address)
+        };
+        page = page.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(180.0)
+                .center()
+                .gap(8.0)
+                .child(icon(&MIC, 40.0).color(k.c.icon_faint))
+                .child(text("Open voxlan on your phone").font(big(19.0)).color(k.c.text_base))
+                .child(quiet(k, hint).align(Align::Center).max_w(280.0)),
+        );
+    }
+    for p in &v.phones {
+        page = page.child(if p.live { live_phone(s, p, k) } else { new_phone(p, k) });
+    }
+    if let Some(url) = &v.camera_url {
+        page = page.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(el().key("preview").w_full().h(203.0).radius(14.0).fill(Color::BLACK).clip_rounded(14.0).native_surface(&s.preview, SurfaceFit::Fit))
+                .child(quiet(k, format!("For OBS, add a Browser source with {url}")).selectable(true)),
+        );
+    }
+    if !v.phones.is_empty() {
+        page = page.child(el().grow(1.0));
+    }
+    page.child(output(s, v, k, layer))
+}
+
+fn new_phone(p: &Phone, k: &Kit) -> El {
+    let session = p.session;
+    let c = card(k).key(format!("phone-{session}")).items_center();
+    if p.approved {
+        return c
+            .child(text(format!("Finish on {}", p.name)).font(big(17.0)).color(k.c.text_base))
+            .child(code(k, &p.code))
+            .child(quiet(k, "Tap “It matches” there too."));
+    }
+    c.child(text(format!("{} wants to connect", p.name)).font(big(17.0)).color(k.c.text_base))
+        .child(code(k, &p.code))
+        .child(quiet(k, "Does the phone show the same code?"))
+        .child(
+            row()
+                .gap(8.0)
+                .child(Button::new("No").control_size(ControlSize::Large).on_press(move |s: &mut State| s.run(|e| e.drop_phone(session))).build(k))
+                .child(
+                    Button::new("It matches")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Large)
+                        .on_press(move |s: &mut State| s.run(|e| e.approve(session)))
+                        .build(k),
+                ),
+        )
+}
+
+fn live_phone(s: &State, p: &Phone, k: &Kit) -> El {
+    let session = p.session;
+    let (tint, state) = if p.muted { (k.c.icon_faint, "Muted".to_owned()) } else { (on_air_color(), format!("Live, {} ms behind", p.latency_ms.max(10))) };
+    card(k)
+        .key(format!("phone-{session}"))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(icon(if p.muted { &MIC_OFF } else { &MIC }, 24.0).color(tint))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(text(p.name.clone()).font(big(16.0)).color(k.c.text_base).truncate())
+                        .child(text(state).font(k.ty.small.clone().features("'tnum' 1")).color(k.c.text_muted)),
+                )
+                .child(Button::new("Disconnect").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| s.run(|e| e.drop_phone(session))).build(k)),
+        )
+        .child(meter(s, k, tint))
+}
+
+fn meter(s: &State, k: &Kit, tint: Color) -> El {
+    row()
+        .w_full()
+        .h(6.0)
+        .radius(3.0)
+        .fill(k.c.layer_03)
+        .clip_rounded(3.0)
+        .child(el().key("level").h(6.0).radius(3.0).fill(tint).w_full().origin(0.0, 0.5).live_w_frac(&s.level))
+}
+
+fn output(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
+    let options: Vec<SelectOption> = v.outputs.iter().map(|o| SelectOption::new(o.id.clone(), o.name.clone())).collect();
+    let picker = Select::options("output", options)
+        .current(v.output.as_ref().map(|o| o.id.as_str()))
+        .placeholder("Nowhere yet")
+        .label("Play the phone into")
+        .open_state(&s.outputs, |s: &mut State| &mut s.outputs)
+        .on_choose(|s: &mut State, id: &str, _| s.run(|e| e.set_output(Some(id.to_owned()))))
+        .build(k, layer);
+    let step = |label: &'static str, name: &'static str, by: i32| {
+        Button::new(label).on_press(move |s: &mut State| s.run(|e| e.nudge_gain(by))).build(k).label(name)
+    };
+    let line = |label: &'static str| row().w_full().items_center().gap(8.0).child(text(label).font(k.ty.body.clone()).color(k.c.text_base).grow(1.0));
+    let advice = match &v.output {
+        Some(o) if o.cable => quiet(k, format!("In your call or recorder, choose “{}” as the microphone.", mic_name(&o.name))),
+        Some(_) => quiet(k, "You'll hear the phone here, but other apps can't use it as a microphone."),
+        None => quiet(k, format!("To use the phone as a microphone in other apps, install {CABLE}. It's free.")),
+    };
+    let mut c = card(k)
+        .child(line("Play into").child(picker))
+        .child(
+            line("Boost")
+                .child(step("−", "Quieter", -3))
+                .child(text(if v.gain_db == 0 { "0 dB".into() } else { format!("{:+} dB", v.gain_db) }).font(k.ty.body.clone().features("'tnum' 1")).color(k.c.text_muted).w(52.0).align(Align::Center))
+                .child(step("+", "Louder", 3)),
+        )
+        .child(advice);
+    if v.output.is_none() {
+        c = c.child(
+            Button::new(format!("Get {CABLE}"))
+                .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(CABLE_URL);
+                })
+                .build(k)
+                .self_start(),
+        );
+    }
+    c
+}
+
+const CABLE: &str = if cfg!(target_os = "macos") { "BlackHole" } else { "VB-CABLE" };
+const CABLE_URL: &str = if cfg!(target_os = "macos") { "https://existential.audio/blackhole/" } else { "https://vb-audio.com/Cable/" };
+
+// ---- Sending ----
+
+fn send(s: &State, v: &SendView, k: &Kit) -> El {
+    let page = col().w_full().grow(1.0).min_h(0.0).gap(12.0).children(trouble(k, &v.trouble)).children(trouble(k, &v.status.error));
+    let title = |t: String| text(t).font(big(22.0)).color(k.c.text_base).align(Align::Center).wrap();
+    let stage = col().w_full().grow(1.0).center().gap(12.0);
+    match &v.status.phase {
+        Phase::Live { name } => page.child(on_air(s, v, name, k)),
+        Phase::Connecting { name } => page.child(stage.child(title(format!("Connecting to {name}")))),
+        Phase::Pairing { name, code: digits, ours } => {
+            let stage = stage.child(title(name.clone())).child(code(k, digits));
+            page.child(if *ours {
+                stage.child(quiet(k, format!("Now confirm it on {name}.")))
+            } else {
+                stage.child(quiet(k, "Does the computer show the same code?")).child(
+                    row()
+                        .gap(8.0)
+                        .pt(8.0)
+                        .child(Button::new("No").control_size(ControlSize::ExtraLarge).on_press(|s: &mut State| s.run(|e| e.disconnect())).build(k))
+                        .child(
+                            Button::new("It matches")
+                                .variant(ButtonVariant::Contrast)
+                                .control_size(ControlSize::ExtraLarge)
+                                .on_press(|s: &mut State| s.run(|e| e.confirm_code()))
+                                .build(k),
+                        ),
+                )
+            })
+        }
+        Phase::Idle => page
+            .child(stage.child(title("Not connected".into())).child(
+                Button::new("Connect").variant(ButtonVariant::Contrast).control_size(ControlSize::ExtraLarge).on_press(|s: &mut State| s.run(|e| e.search())).build(k),
+            ))
+            .child(by_address(s, k)),
+        Phase::Searching if v.status.nearby.is_empty() => page
+            .child(
+                stage
+                    .child(title("Looking for your computer".into()))
+                    .child(quiet(k, "Open voxlan there too, on the same network.").align(Align::Center).max_w(280.0)),
+            )
+            .child(by_address(s, k)),
+        Phase::Searching => {
+            let mut list = col().w_full().grow(1.0).min_h(0.0).gap(8.0).key("nearby").scroll(ScrollSpec::default()).child(title("Connect to".into()).self_start());
+            for f in &v.status.nearby {
+                let id = f.id;
+                list = list.child(
+                    Button::new(f.name.clone())
+                        .control_size(ControlSize::ExtraLarge)
+                        .on_press(move |s: &mut State| s.run(|e| e.pick(id)))
+                        .build(k)
+                        .key(format!("near-{id:02x?}"))
+                        .w_full(),
+                );
+            }
+            page.child(list).child(by_address(s, k))
+        }
+    }
+}
+
+fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
+    let (fill, ink) = if v.muted { (k.c.layer_03, k.c.text_base) } else { (on_air_color(), Color::WHITE) };
+    let ring = |size: f32, a: f32| {
+        let e = el().size(size, size).radius(size / 2.0).fill(on_air_color().alpha(a)).absolute((220.0 - size) / 2.0, (220.0 - size) / 2.0);
+        if v.muted { e.opacity(0.0) } else { e.live_scale(&s.glow) }
+    };
+    let button = el()
+        .key("mute")
+        .role("button")
+        .label(if v.muted { "Unmute" } else { "Mute" })
+        .focusable(true)
+        .absolute(42.0, 42.0)
+        .size(136.0, 136.0)
+        .radius(68.0)
+        .fill(fill)
+        .center()
+        .on_press(|s: &mut State| s.run(|e| e.toggle_mute()))
+        .child(icon(if v.muted { &MIC_OFF } else { &MIC }, 52.0).color(ink));
+    let state = if v.muted { "Muted. Tap to talk." } else { "Live. Tap to mute." };
+    let mut controls = row().w_full().justify_center().gap(8.0);
+    if camera::SUPPORTED {
+        let cam = v.camera;
+        controls = controls.child(
+            Button::new(if cam.is_some() { "Stop camera" } else { "Camera" })
+                .control_size(ControlSize::ExtraLarge)
+                .on_press(move |s: &mut State| s.run(|e| e.set_camera(if cam.is_some() { None } else { Some(false) })))
+                .build(k)
+                .key("camera"),
+        );
+        if let (Some(front), true) = (cam, camera::HAS_TWO) {
+            controls = controls.child(
+                Button::new("Flip").control_size(ControlSize::ExtraLarge).on_press(move |s: &mut State| s.run(|e| e.set_camera(Some(!front)))).build(k).key("flip"),
+            );
+        }
+    }
+    controls = controls.child(
+        Button::new("Disconnect").variant(ButtonVariant::Ghost).control_size(ControlSize::ExtraLarge).on_press(|s: &mut State| s.run(|e| e.disconnect())).build(k),
+    );
+    col()
+        .w_full()
+        .grow(1.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .center()
+                .gap(20.0)
+                .child(el().size(220.0, 220.0).child(ring(220.0, 0.12)).child(ring(180.0, 0.22)).child(button))
+                .child(
+                    col()
+                        .items_center()
+                        .gap(4.0)
+                        .child(text(name.to_owned()).font(big(22.0)).color(k.c.text_base))
+                        .child(quiet(k, state)),
+                ),
+        )
+        .child(controls)
+}
+
+fn by_address(s: &State, k: &Kit) -> El {
+    let Some(edit) = &s.address else {
+        return Button::new("Enter an address instead")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .on_press(|s: &mut State| s.address = Some(TextEdit::new("")))
+            .build(k)
+            .self_center();
+    };
+    let field = TextInput::new(edit)
+        .label("The computer's address")
+        .placeholder("192.168.1.20")
+        .on_edit(|s: &mut State| s.address.get_or_insert_with(|| TextEdit::new("")))
+        .on_submit(|s: &mut State, _: &mut rune::Tx| s.connect_typed())
+        .build(k)
+        .key("address")
+        .grow(1.0);
+    let connect = Button::new("Connect").control_size(ControlSize::Large).on_press(|s: &mut State| s.connect_typed()).build(k).key("connect");
+    let mut c = col().w_full().gap(6.0).child(row().w_full().gap(8.0).items_center().child(field).child(connect));
+    if s.bad_address {
+        c = c.child(quiet(k, "That should look like 192.168.1.20. The computer shows its own."));
+    }
+    c
+}
