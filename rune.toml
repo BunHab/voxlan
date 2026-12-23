@@ -17,3 +17,6 @@ sources = ["android/src"]
 lib_name = "voxlan"
 activity = "app.voxlan.MainActivity"
 abis = ["arm64-v8a"]
+compress_native_libs = true
+minify = true
+proguard_rules = ["android/keep.pro"]
