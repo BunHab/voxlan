@@ -3,11 +3,11 @@
 //! Senders shout a probe on every interface and receivers answer it directly. Receivers also
 //! announce themselves over mDNS for the sake of iOS, which only does Bonjour.
 
-use super::{PROBE_PORT, STREAM_PORT};
+use super::{CABLE_PORT, PROBE_PORT, STREAM_PORT};
 use crate::store::clean_name;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -28,6 +28,39 @@ pub fn short_id(key: &[u8; 32]) -> [u8; 8] {
     key[..8].try_into().unwrap()
 }
 
+/// What a receiver answers to a probe.
+pub fn reply(key: &[u8; 32], name: &str, port: u16) -> Vec<u8> {
+    [REPLY, &port.to_be_bytes(), &short_id(key), name.as_bytes()].concat()
+}
+
+/// Answers a probe that came over the stream port, which is the only one a cable has. False if
+/// it's the start of a handshake instead, whose first byte is always zero.
+pub fn answer_probe(mut s: &TcpStream, reply: &[u8]) -> io::Result<bool> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut first = [0];
+    if s.peek(&mut first)? == 0 || first[0] != PROBE[0] {
+        return Ok(false);
+    }
+    let mut asked = [0; PROBE.len()];
+    s.read_exact(&mut asked)?;
+    if asked == PROBE {
+        s.write_all(reply)?;
+    }
+    Ok(true)
+}
+
+/// The computer at the other end of the USB cable, if there is one.
+pub fn cable() -> Option<Found> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, CABLE_PORT));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    s.write_all(PROBE).ok()?;
+    let mut said = vec![];
+    s.take(256).read_to_end(&mut said).ok()?;
+    let (id, name, _) = parse_reply(&said)?;
+    Some(Found { id, name, addrs: vec![addr] })
+}
+
 /// Keeps a receiver discoverable until dropped.
 pub struct Beacon {
     stop: Arc<AtomicBool>,
@@ -38,7 +71,7 @@ pub struct Beacon {
 impl Beacon {
     pub fn start(key: &[u8; 32], name: &str, port: u16) -> Beacon {
         let stop = Arc::new(AtomicBool::new(false));
-        let reply = [REPLY, &port.to_be_bytes(), &short_id(key), name.as_bytes()].concat();
+        let reply = reply(key, name, port);
         match probe_socket() {
             Ok(s) => {
                 let stop = stop.clone();
@@ -146,6 +179,14 @@ pub fn look(own: [u8; 8]) -> Vec<Found> {
     let mut found = super::bonjour::browse(Duration::from_millis(1200));
     #[cfg(not(target_os = "ios"))]
     let mut found = probe(Duration::from_millis(700)).unwrap_or_default();
+    if cfg!(target_os = "android")
+        && let Some(c) = cable()
+    {
+        match found.iter_mut().find(|f| f.id == c.id) {
+            Some(f) => f.addrs.extend(c.addrs),
+            None => found.push(c),
+        }
+    }
     found.retain(|f| f.id != own);
     for f in &mut found {
         f.addrs.sort_by_key(rank);
@@ -153,7 +194,7 @@ pub fn look(own: [u8; 8]) -> Vec<Found> {
     found
 }
 
-/// Real LAN addresses before tunnels, containers and link-local leftovers.
+/// The cable first, then real LAN addresses before tunnels, containers and link-local leftovers.
 fn rank(a: &SocketAddr) -> u8 {
     match a.ip() {
         IpAddr::V4(ip) if ip.is_loopback() => 0,

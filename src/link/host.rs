@@ -1,8 +1,8 @@
 //! The receiving end: accepts phones, mixes their microphones and hands out camera frames.
 
-use super::discovery::Beacon;
+use super::discovery::{self, Beacon};
 use super::secure::{self, Channel, HEADER, Me, Msg};
-use super::{FRAME, Notify, STREAM_PORT, Tuning};
+use super::{FRAME, Lens, Notify, STREAM_PORT, Tuning};
 use crate::audio::jitter::Jitter;
 use crate::store::Store;
 use std::io;
@@ -31,6 +31,10 @@ pub struct Source {
     theirs: AtomicBool,
     muted: AtomicBool,
     tuning: Mutex<Option<Tuning>>,
+    /// How often the phone was told to change that, and hasn't answered yet.
+    told: AtomicU32,
+    lens: Mutex<Option<Lens>>,
+    wired: AtomicBool,
     peak: AtomicU32,
 }
 
@@ -46,6 +50,16 @@ impl Source {
 
     pub fn muted(&self) -> bool {
         self.muted.load(Relaxed)
+    }
+
+    /// The sound comes over a USB cable.
+    pub fn wired(&self) -> bool {
+        self.wired.load(Relaxed)
+    }
+
+    /// The camera it's filming with, if it is.
+    pub fn lens(&self) -> Option<Lens> {
+        *self.lens.lock().unwrap()
     }
 
     /// `None` until the phone says so.
@@ -64,6 +78,7 @@ impl Source {
     /// Can wait on the network.
     pub fn send_tuning(&self) {
         if let Some(t) = self.tuning() {
+            self.told.fetch_add(1, Relaxed);
             let _ = self.channel.send(&Msg::Tuning(t));
         }
     }
@@ -135,6 +150,8 @@ impl Feed {
 struct Shared {
     store: Store,
     me: Me,
+    /// For phones that ask who's there over a cable.
+    reply: Vec<u8>,
     sources: Mutex<Vec<Arc<Source>>>,
     feed: Arc<Feed>,
     listening: AtomicBool,
@@ -159,6 +176,7 @@ impl Host {
         let beacon = discoverable.then(|| Beacon::start(&me.public, name, port));
         let shared = Arc::new(Shared {
             store,
+            reply: discovery::reply(&me.public, name, port),
             me,
             sources: Mutex::default(),
             feed: Arc::default(),
@@ -283,6 +301,9 @@ fn accept(shared: &Arc<Shared>, tcp: &TcpListener) {
         let (shared, busy) = (shared.clone(), busy.clone());
         std::thread::spawn(move || {
             let _busy = busy;
+            if discovery::answer_probe(&stream, &shared.reply).unwrap_or(true) {
+                return;
+            }
             if let Err(e) = serve(&shared, stream) {
                 eprintln!("voxlan: a device left: {e}");
             }
@@ -306,6 +327,9 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
         theirs: AtomicBool::new(false),
         muted: AtomicBool::new(false),
         tuning: Mutex::default(),
+        told: AtomicU32::new(0),
+        lens: Mutex::default(),
+        wired: AtomicBool::new(false),
         peak: AtomicU32::new(0),
     });
     {
@@ -342,7 +366,25 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
                 source.jitter.lock().unwrap().muted = m;
                 source.ear.lock().unwrap().muted = m;
             }
-            Msg::Tuning(t) => *source.tuning.lock().unwrap() = Some(t),
+            Msg::Tuning(t) => {
+                // The phone repeats what it was told. While there's more on the way, that's old news.
+                let left = source.told.load(Relaxed).saturating_sub(1);
+                source.told.store(left, Relaxed);
+                if left > 0 {
+                    continue;
+                }
+                *source.tuning.lock().unwrap() = Some(t);
+            }
+            Msg::Lens(l) => *source.lens.lock().unwrap() = Some(l),
+            Msg::Sound(seq, pcm) => {
+                if !source.wired.swap(true, Relaxed) {
+                    hurry();
+                }
+                if source.live() {
+                    heard(shared, source, seq, &pcm);
+                }
+                continue;
+            }
             Msg::Video(last, part) if source.live() => {
                 if jpeg.len() + part.len() > MAX_JPEG {
                     return Err(io::Error::other("camera frame too large"));
@@ -359,6 +401,7 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
             Msg::Video(..) => continue,
             Msg::VideoOff => {
                 jpeg.clear();
+                *source.lens.lock().unwrap() = None;
                 shared.feed.end(source.session);
             }
             Msg::Seen => continue,
@@ -402,16 +445,22 @@ fn receive(shared: &Shared, udp: &UdpSocket) {
         let Some((session, seq, sealed)) = secure::header(&buf[..n]) else { continue };
         let source = shared.sources.lock().unwrap().iter().find(|s| s.session == session && s.live()).cloned();
         let Some(source) = source else { continue };
-        if source.channel.open(seq, sealed, &mut pcm) != Some(FRAME * 2) {
-            continue;
+        if let Some(n) = source.channel.open(seq, sealed, &mut pcm) {
+            heard(shared, &source, seq, &pcm[..n]);
         }
-        let frame: [i16; FRAME] = std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]));
-        let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        source.peak.fetch_max(peak as u32, Relaxed);
-        source.jitter.lock().unwrap().push(seq, &frame);
-        if shared.listening.load(Relaxed) {
-            source.ear.lock().unwrap().push(seq, &frame);
-        }
+    }
+}
+
+fn heard(shared: &Shared, source: &Source, seq: u32, pcm: &[u8]) {
+    if pcm.len() != FRAME * 2 {
+        return;
+    }
+    let frame: [i16; FRAME] = std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]));
+    let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    source.peak.fetch_max(peak as u32, Relaxed);
+    source.jitter.lock().unwrap().push(seq, &frame);
+    if shared.listening.load(Relaxed) {
+        source.ear.lock().unwrap().push(seq, &frame);
     }
 }
 

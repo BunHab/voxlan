@@ -200,3 +200,56 @@ fn mute_and_camera_state_get_across() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(!h.feed().on());
 }
+
+/// What adb does with a phone on a cable: whatever connects over there comes out over here.
+fn cable_to(port: u16) {
+    let phone = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, voxlan::link::CABLE_PORT)).unwrap();
+    std::thread::spawn(move || {
+        for a in phone.incoming().flatten() {
+            let b = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn a_cable_carries_everything() {
+    let desk = Store::in_memory();
+    let (h, _) = host(&desk);
+    cable_to(h.port());
+    let found = voxlan::link::discovery::cable().expect("the computer at the other end");
+    assert_eq!((found.name.as_str(), &found.id[..]), ("desk", &desk.get().public[..8]));
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(found.addrs[0]);
+    pair(&h, &s);
+    assert!(rms(&talk(&h, &s, 1000)[RATE as usize / 2..]) > 0.3);
+    assert!(h.sources()[0].wired());
+}
+
+#[test]
+fn the_computer_learns_what_the_camera_can_do_and_steers_it() {
+    let (h, addr) = host(&Store::in_memory());
+    let phone = Store::in_memory();
+    let s = Sender::start(phone.clone(), "phone", false, quiet());
+    let lens = voxlan::link::Lens { rate: 60, zoom: (7, 70), brightness: true, ..Default::default() };
+    // Before there's anyone to tell.
+    s.set_lens(lens);
+    s.connect(addr);
+    pair(&h, &s);
+    wait("lens", || h.sources()[0].lens() == Some(lens));
+    wait("tuning", || h.sources()[0].tuning().is_some());
+    // As fast as a slider goes. The last one counts, and it never jumps back.
+    for zoom in 11..=60 {
+        h.sources()[0].tune(|t| t.zoom = zoom);
+        h.sources()[0].send_tuning();
+        assert_eq!(h.sources()[0].tuning().unwrap().zoom, zoom);
+    }
+    wait("zoom", || phone.get().tuning.zoom == 60);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(h.sources()[0].tuning().unwrap().zoom, 60);
+}

@@ -4,7 +4,7 @@
 //! man in the middle from grinding keys until both screens agree, the sender commits to its key
 //! and a nonce before it learns the receiver's nonce.
 
-use super::Tuning;
+use super::{Lens, Tuning};
 use crate::store::clean_name;
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -78,6 +78,9 @@ pub enum Msg {
     Tuning(Tuning),
     /// A whole JPEG made it across.
     Seen,
+    /// Numbered sound, for lines that don't do datagrams.
+    Sound(u32, Vec<u8>),
+    Lens(Lens),
 }
 
 fn read_frame(s: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -174,8 +177,16 @@ impl Channel {
             Msg::Video(true, b) => (3, b),
             Msg::VideoOff => (4, &[]),
             Msg::Ping => (5, &[]),
-            Msg::Tuning(t) => (6, &[t.boost_db as u8, t.denoise, t.size, t.rate]),
+            Msg::Tuning(t) => {
+                let flags = t.mirror as u8 | (t.torch as u8) << 1;
+                (6, &[t.boost_db as u8, t.denoise, t.size, t.rate, t.zoom, t.brightness as u8, t.focus, t.white, t.effect, flags])
+            }
             Msg::Seen => (7, &[]),
+            Msg::Sound(seq, pcm) => (8, &[&seq.to_be_bytes(), &pcm[..]].concat()),
+            Msg::Lens(l) => {
+                let flags = l.brightness as u8 | (l.focus as u8) << 1 | (l.white as u8) << 2 | (l.torch as u8) << 3;
+                (9, &[l.rate, l.zoom.0, l.zoom.1, flags])
+            }
         };
         self.send_raw(kind, body)
     }
@@ -235,7 +246,7 @@ impl Reader<'_> {
         if plain.is_empty() {
             return Err(bad("empty message"));
         }
-        let body = plain.split_off(1);
+        let mut body = plain.split_off(1);
         Ok(match plain[0] {
             0 => Msg::Accept,
             1 => Msg::Muted(body.first() == Some(&1)),
@@ -245,9 +256,27 @@ impl Reader<'_> {
             6 if body.len() >= 2 => {
                 let usual = Tuning::default();
                 let at = |i: usize, or: u8| body.get(i).copied().unwrap_or(or);
-                Msg::Tuning(Tuning { boost_db: body[0] as i8, denoise: body[1], size: at(2, usual.size), rate: at(3, usual.rate) }.limited())
+                let t = Tuning {
+                    boost_db: body[0] as i8,
+                    denoise: body[1],
+                    size: at(2, usual.size),
+                    rate: at(3, usual.rate),
+                    zoom: at(4, usual.zoom),
+                    brightness: at(5, 0) as i8,
+                    focus: at(6, 0),
+                    white: at(7, 0),
+                    effect: at(8, 0),
+                    mirror: at(9, 0) & 1 != 0,
+                    torch: at(9, 0) & 2 != 0,
+                };
+                Msg::Tuning(t.limited())
             }
             7 => Msg::Seen,
+            8 if body.len() > 4 => Msg::Sound(u32::from_be_bytes([body[0], body[1], body[2], body[3]]), body.split_off(4)),
+            9 if body.len() >= 4 => {
+                let can = |bit: u8| body[3] >> bit & 1 != 0;
+                Msg::Lens(Lens { rate: body[0], zoom: (body[1], body[2]), brightness: can(0), focus: can(1), white: can(2), torch: can(3) })
+            }
             // Unknown kinds come from newer versions. Harmless.
             _ => Msg::Ping,
         })
@@ -280,6 +309,20 @@ mod tests {
         assert_eq!((phone.name.as_str(), desk.name.as_str()), ("desk", "phone"));
         let (again, _) = pair();
         assert_ne!(phone.session, again.session);
+    }
+
+    #[test]
+    fn settings_arrive_as_they_were_sent() {
+        let (phone, desk) = pair();
+        let t = Tuning { boost_db: -3, denoise: 2, size: 1, rate: 2, zoom: 27, brightness: -4, focus: 5, white: 3, effect: 1, mirror: true, torch: true };
+        let l = Lens { rate: 60, zoom: (7, 70), brightness: true, focus: false, white: true, torch: true };
+        for m in [Msg::Tuning(t), Msg::Lens(l), Msg::Sound(9, vec![1, 2, 3])] {
+            phone.channel.send(&m).unwrap();
+        }
+        let mut r = desk.channel.reader().unwrap();
+        assert_eq!(r.read().unwrap(), Msg::Tuning(t));
+        assert_eq!(r.read().unwrap(), Msg::Lens(l));
+        assert_eq!(r.read().unwrap(), Msg::Sound(9, vec![1, 2, 3]));
     }
 
     #[test]

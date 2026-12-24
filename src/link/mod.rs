@@ -9,9 +9,11 @@ pub mod discovery;
 pub mod host;
 pub mod secure;
 pub mod sender;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod usb;
 
 use crate::audio::denoise::STRONGEST;
-use crate::camera::{HEIGHTS, RATES};
+use crate::camera::{EFFECTS, HEIGHTS, RATES, WHITES};
 use serde::{Deserialize, Serialize};
 
 pub const RATE: u32 = 48_000;
@@ -24,6 +26,8 @@ pub const FRAME: usize = RATE as usize / 1000 * FRAME_MS as usize;
 pub const PROBE_PORT: u16 = 47_800;
 /// Preferred port for streams. Falls back to any free one, which discovery then reports.
 pub const STREAM_PORT: u16 = 47_801;
+/// Where a phone on a USB cable finds the computer, on its own loopback. See [`usb`].
+pub const CABLE_PORT: u16 = 47_803;
 
 /// How the phone treats its microphone and camera. Either end can change it, and the phone remembers.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,11 +40,38 @@ pub struct Tuning {
     pub size: u8,
     /// Which of [`RATES`] to film at.
     pub rate: u8,
+    /// In tenths, so 10 is the main lens as it is.
+    pub zoom: u8,
+    /// In thirds of a stop.
+    pub brightness: i8,
+    /// Zero is automatic, then from as near as it goes (1) to [`FARTHEST`].
+    pub focus: u8,
+    /// Which of [`WHITES`].
+    pub white: u8,
+    /// Which of [`EFFECTS`].
+    pub effect: u8,
+    pub mirror: bool,
+    pub torch: bool,
+}
+
+pub const FARTHEST: u8 = 11;
+
+/// What the camera that's filming can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lens {
+    /// The most pictures a second, up to what was asked for.
+    pub rate: u8,
+    /// How far out and in it goes, in tenths.
+    pub zoom: (u8, u8),
+    pub brightness: bool,
+    pub focus: bool,
+    pub white: bool,
+    pub torch: bool,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { boost_db: 0, denoise: 0, size: 3, rate: 1 }
+        Tuning { boost_db: 0, denoise: 0, size: 3, rate: 1, zoom: 10, brightness: 0, focus: 0, white: 0, effect: 0, mirror: false, torch: false }
     }
 }
 
@@ -52,8 +83,29 @@ impl Tuning {
             denoise: self.denoise.min(STRONGEST),
             size: self.size.min(HEIGHTS.len() as u8 - 1),
             rate: self.rate.min(RATES.len() as u8 - 1),
+            zoom: self.zoom.clamp(1, 100),
+            brightness: self.brightness.clamp(-6, 6),
+            focus: self.focus.min(FARTHEST),
+            white: self.white.min(WHITES.len() as u8 - 1),
+            effect: self.effect.min(EFFECTS.len() as u8 - 1),
+            ..self
         }
     }
+}
+
+/// How looking for phones on a USB cable is going.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Cable {
+    #[default]
+    Off,
+    /// Fetching adb, since this computer didn't have it.
+    Fetching,
+    /// No phone that lets us in, as far as adb can tell.
+    Waiting,
+    /// There's one, but it wants to be asked first.
+    Locked,
+    Ready,
+    Trouble(String),
 }
 
 /// Called from network threads whenever something the UI shows has changed.

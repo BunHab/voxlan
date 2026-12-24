@@ -1,8 +1,8 @@
 //! The sending end: finds a receiver, connects to it on its own, and keeps the line up.
 
-use super::discovery::{Found, look, short_id};
+use super::discovery::{self, Found, look, short_id};
 use super::secure::{self, Channel, Me, Msg};
-use super::{FRAME, Notify, Tuning};
+use super::{CABLE_PORT, FRAME, Lens, Notify, Tuning};
 use crate::audio::denoise::Denoiser;
 use crate::audio::output::soften;
 use crate::camera::RATES;
@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,8 @@ struct Line {
     session: u32,
     channel: Channel,
     udp: UdpSocket,
+    /// A cable has no datagrams, so there the sound goes this way.
+    wire: Option<SyncSender<(u32, [u8; FRAME * 2])>>,
     /// Next sequence number and samples waiting for a full frame.
     pending: Mutex<(u32, Vec<i16>, Vec<u8>)>,
     ours: AtomicBool,
@@ -121,6 +124,7 @@ struct Shared {
     wake: Condvar,
     muted: AtomicBool,
     camera: AtomicBool,
+    lens: Mutex<Option<Lens>>,
     /// The store's tuning, where the capture thread can get at it. The boost is a factor, as bits.
     boost: AtomicU32,
     denoise: AtomicU8,
@@ -147,6 +151,7 @@ impl Sender {
             wake: Condvar::new(),
             muted: AtomicBool::new(false),
             camera: AtomicBool::new(false),
+            lens: Mutex::default(),
             boost: AtomicU32::default(),
             denoise: AtomicU8::default(),
             denoiser: Mutex::default(),
@@ -223,9 +228,16 @@ impl Sender {
 
     pub fn camera_off(&self) {
         self.0.camera.store(false, Relaxed);
+        *self.0.lens.lock().unwrap() = None;
         if let Some(line) = self.0.live_line() {
             line.film(|f| (f.next, f.off) = (None, true));
         }
+    }
+
+    /// Can wait on the network.
+    pub fn set_lens(&self, lens: Lens) {
+        *self.0.lens.lock().unwrap() = Some(lens);
+        self.0.tell(&Msg::Lens(lens));
     }
 
     pub fn camera_on(&self) {
@@ -265,7 +277,9 @@ impl Sender {
                 for (b, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&*pcm) {
                     *b = v.to_le_bytes();
                 }
-                if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
+                if let Some(wire) = &line.wire {
+                    let _ = wire.try_send((*seq, bytes));
+                } else if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
                     let _ = line.udp.send(packet);
                 }
                 *seq += 1;
@@ -338,7 +352,7 @@ impl Shared {
         }
     }
 
-    fn run(&self, discover: bool) {
+    fn run(self: &Arc<Self>, discover: bool) {
         // Receivers that turned us down, so we don't keep ringing their bell.
         let mut refused: HashSet<[u8; 8]> = HashSet::new();
         let mut quiet_rounds = 0;
@@ -411,7 +425,7 @@ impl Shared {
     }
 
     /// One whole connection, from dialling to hanging up.
-    fn call(&self, target: Target, was_live: &mut bool) -> io::Result<()> {
+    fn call(self: &Arc<Self>, target: Target, was_live: &mut bool) -> io::Result<()> {
         let (name, addrs) = match target {
             Target::Found(f) => (f.name, f.addrs),
             Target::Address(a) => (a.ip().to_string(), vec![a]),
@@ -430,10 +444,14 @@ impl Shared {
         udp.connect(peer)?;
         // Marks it as a call, which good routers and Wi-Fi chips let through first.
         let _ = socket2::SockRef::from(&udp).set_tos_v4(0xB8);
+        let wired = peer.ip().is_loopback() && peer.port() == CABLE_PORT;
+        // Not much more than what the computer would hold back anyway.
+        let (wire, sound) = wired.then(|| sync_channel(16)).unzip();
         let line = Arc::new(Line {
             session: hs.session,
             channel: hs.channel,
             udp,
+            wire,
             pending: Mutex::new((0, Vec::with_capacity(FRAME), vec![])),
             ours: AtomicBool::new(known),
             theirs: AtomicBool::new(false),
@@ -456,9 +474,31 @@ impl Shared {
         }
         control.set_read_timeout(Some(Duration::from_secs(6)))?;
 
-        let pinger = line.clone();
+        if let Some(sound) = sound {
+            let line = Arc::downgrade(&line);
+            std::thread::spawn(move || {
+                // Over once the line is gone, since that has the other end.
+                while let Ok((seq, pcm)) = sound.recv() {
+                    let Some(line) = line.upgrade() else { return };
+                    if line.channel.send(&Msg::Sound(seq, pcm.to_vec())).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+
+        let (pinger, me, id) = (line.clone(), self.clone(), short_id(&hs.key));
         std::thread::spawn(move || {
             while pinger.channel.send(&Msg::Ping).is_ok() {
+                // Plugged in meanwhile. A cable beats any Wi-Fi.
+                if cfg!(target_os = "android")
+                    && !wired
+                    && pinger.live()
+                    && let Some(c) = discovery::cable().filter(|c| c.id == id)
+                {
+                    *me.wanted.lock().unwrap() = Some(Target::Found(c));
+                    return pinger.channel.close();
+                }
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
@@ -498,6 +538,10 @@ impl Shared {
                 *was_live = true;
                 line.channel.send(&Msg::Muted(self.muted.load(Relaxed)))?;
                 line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
+                let lens = *self.lens.lock().unwrap();
+                if let Some(l) = lens {
+                    line.channel.send(&Msg::Lens(l))?;
+                }
                 self.set(|s| {
                     if s.phase != Phase::Idle {
                         s.phase = Phase::Live { name: name.to_owned() };

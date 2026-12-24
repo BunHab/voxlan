@@ -35,12 +35,14 @@ pub struct Settings {
     pub patience: u32,
     /// Other apps hear nothing while the sound is being tested.
     pub mute_tests: bool,
+    /// Look for phones on a USB cable too.
+    pub usb: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let (secret, public) = crate::link::secure::keypair();
-        Settings { secret, public, trusted: vec![], sends: None, output: None, tuning: Tuning::default(), patience: 30, mute_tests: true }
+        Settings { secret, public, trusted: vec![], sends: None, output: None, tuning: Tuning::default(), patience: 30, mute_tests: true, usb: false }
     }
 }
 
@@ -118,7 +120,7 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-fn data_dir() -> Option<PathBuf> {
+pub fn data_dir() -> Option<PathBuf> {
     if let Some(d) = DATA_DIR.get() {
         return Some(d.clone());
     }
