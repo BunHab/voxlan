@@ -178,11 +178,19 @@ fn mute_and_camera_state_get_across() {
     assert_eq!(rms(&talk(&h, &s, 200)), 0.0);
 
     let jpeg = vec![7u8; 150_000];
-    s.push_jpeg(&jpeg);
+    s.push_jpeg(jpeg.clone());
     s.camera_on();
-    s.push_jpeg(&jpeg);
+    s.push_jpeg(jpeg.clone());
     let (n, got) = h.feed().next(0, Duration::from_secs(3)).expect("frame");
     assert_eq!((n, &*got), (1, &jpeg));
+    // Faster than they can be sent, which must not leave the computer looking at an old one.
+    for i in 0..100 {
+        s.push_jpeg(vec![i; 150_000]);
+    }
+    wait("the newest frame", || h.feed().next(0, Duration::from_millis(100)).is_some_and(|(_, jpeg)| jpeg[0] == 99));
+    s.push_jpeg(jpeg);
     s.camera_off();
     wait("camera off", || !h.feed().on());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!h.feed().on());
 }

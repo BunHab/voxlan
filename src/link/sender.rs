@@ -52,11 +52,58 @@ struct Line {
     pending: Mutex<(u32, Vec<i16>, Vec<u8>)>,
     ours: AtomicBool,
     theirs: AtomicBool,
+    film: Mutex<Film>,
+    filmed: Condvar,
 }
+
+/// Camera frames on their way out. The network would happily queue up a second of them, so what
+/// counts is how many the computer hasn't seen.
+#[derive(Default)]
+struct Film {
+    /// Replaced by a newer one if it's still here by then.
+    next: Option<Vec<u8>>,
+    unseen: u32,
+    /// Older computers don't say what they've seen.
+    says: bool,
+    /// That was the last of it. Goes the same way, so no frame can come after.
+    off: bool,
+    over: bool,
+}
+
+/// One arriving while the next is on its way.
+const MAX_UNSEEN: u32 = 2;
 
 impl Line {
     fn live(&self) -> bool {
         self.ours.load(Relaxed) && self.theirs.load(Relaxed)
+    }
+
+    fn film(&self, change: impl FnOnce(&mut Film)) {
+        change(&mut self.film.lock().unwrap());
+        self.filmed.notify_all();
+    }
+
+    /// Sends frames until the line is closed.
+    fn roll(&self) {
+        loop {
+            let film = self.film.lock().unwrap();
+            let mut film = self.filmed.wait_while(film, |f| !f.over && !f.off && (f.next.is_none() || f.says && f.unseen >= MAX_UNSEEN)).unwrap();
+            if film.over {
+                return;
+            }
+            let sent = if std::mem::take(&mut film.off) {
+                drop(film);
+                self.channel.send(&Msg::VideoOff)
+            } else {
+                let jpeg = film.next.take().unwrap_or_default();
+                film.unseen += 1;
+                drop(film);
+                self.channel.send_jpeg(&jpeg)
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -172,7 +219,9 @@ impl Sender {
 
     pub fn camera_off(&self) {
         self.0.camera.store(false, Relaxed);
-        self.0.tell(&Msg::VideoOff);
+        if let Some(line) = self.0.live_line() {
+            line.film(|f| (f.next, f.off) = (None, true));
+        }
     }
 
     pub fn camera_on(&self) {
@@ -222,12 +271,12 @@ impl Sender {
         self.0.peak.fetch_max(peak as u32, Relaxed);
     }
 
-    /// Blocks while the network is behind, so callers should drop frames meanwhile.
-    pub fn push_jpeg(&self, jpeg: &[u8]) {
+    /// Sent as soon as the computer has seen the ones before it.
+    pub fn push_jpeg(&self, jpeg: Vec<u8>) {
         if self.0.camera.load(Relaxed)
             && let Some(line) = self.0.live_line()
         {
-            let _ = line.channel.send_jpeg(jpeg);
+            line.film(|f| f.next = Some(jpeg));
         }
     }
 
@@ -383,6 +432,8 @@ impl Shared {
             pending: Mutex::new((0, Vec::with_capacity(FRAME), vec![])),
             ours: AtomicBool::new(known),
             theirs: AtomicBool::new(false),
+            film: Mutex::default(),
+            filmed: Condvar::new(),
         });
         {
             let mut slot = self.line.lock().unwrap();
@@ -407,7 +458,11 @@ impl Shared {
             }
         });
 
+        let camera = line.clone();
+        std::thread::spawn(move || camera.roll());
+
         let result = self.listen(&line, &hs.key, &hs.name, known, was_live);
+        line.film(|f| f.over = true);
         line.channel.close();
         result
     }
@@ -424,6 +479,10 @@ impl Shared {
                     line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
                     (self.notify)();
                 }
+                Msg::Seen => line.film(|f| {
+                    f.unseen = f.unseen.saturating_sub(1);
+                    f.says = true;
+                }),
                 _ => {}
             }
             if !saved && line.ours.load(Relaxed) {

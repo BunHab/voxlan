@@ -173,7 +173,7 @@ mod scene {
     use super::*;
     use crate::link::Tuning;
 
-    const TUNING: Tuning = Tuning { boost_db: 6, denoise: 2 };
+    const TUNING: Tuning = Tuning { boost_db: 6, denoise: 2, video: 1 };
 
     pub fn waiting() -> View {
         if SENDS_BY_DEFAULT { sending(Phase::Searching) } else { View::Receive(receiving(vec![])) }
@@ -219,6 +219,7 @@ const SCENES: &[Scene] = &[
     ("camera", |s| {
         let mut v = scene::receiving(vec![scene::phone(true)]);
         v.camera_url = Some("http://127.0.0.1:47802/camera".into());
+        v.fps = 30;
         s.view = View::Receive(v);
         let _ = s.preview.push_bytes(rune::native_surface::synthetic(1280, 720, 3), 1);
     }),

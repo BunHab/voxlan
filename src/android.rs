@@ -3,8 +3,9 @@
 use crate::audio::aaudio;
 use crate::audio::capture::{OnError, OnSamples};
 use crate::camera::OnJpeg;
+use crate::camera::turn::{Plane, upright};
 use crate::store;
-use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JFloatArray, JString, JValue, ReleaseMode};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::{Mutex, OnceLock};
@@ -25,9 +26,9 @@ pub fn stop_mic() {
     let _ = call("stopMic", "()V", &[]);
 }
 
-pub fn start_camera(front: bool, push: OnJpeg, fail: OnError) -> Result<(), String> {
+pub fn start_camera(front: bool, (height, quality): (u32, u32), push: OnJpeg, fail: OnError) -> Result<(), String> {
     *CAMERA.lock().unwrap() = Some((push, fail));
-    call("startCamera", "(Z)V", &[JValue::Bool(front.into())])
+    call("startCamera", "(ZII)V", &[JValue::Bool(front.into()), JValue::Int(height as i32), JValue::Int(quality as i32)])
 }
 
 pub fn stop_camera() {
@@ -100,10 +101,43 @@ extern "system" fn Java_app_voxlan_Phone_closeStream<'l>(_: JNIEnv<'l>, _: JClas
 
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_voxlan_Phone_jpeg<'l>(env: JNIEnv<'l>, _: JClass<'l>, frame: JByteArray<'l>) {
-    // This can wait on the network, so nothing may be locked meanwhile.
     let push = CAMERA.lock().unwrap().as_ref().map(|(push, _)| push.clone());
     if let (Some(push), Ok(frame)) = (push, env.convert_byte_array(&frame)) {
-        push(&frame);
+        push(frame);
+    }
+}
+
+/// See [`upright`]. `size` is the width and height, `steps` the rows and pixels of light and colour.
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_upright<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    y: JByteBuffer<'l>,
+    u: JByteBuffer<'l>,
+    v: JByteBuffer<'l>,
+    row: jint,
+    color_row: jint,
+    color_pixel: jint,
+    width: jint,
+    height: jint,
+    degrees: jint,
+    out: JByteArray<'l>,
+) {
+    let plane = |b: &JByteBuffer, row: jint, pixel: jint| {
+        let (at, len) = (env.get_direct_buffer_address(b).ok()?, env.get_direct_buffer_capacity(b).ok()?);
+        // SAFETY: Kotlin holds on to the image, and so to its buffers, until this returns.
+        Some(Plane { data: unsafe { std::slice::from_raw_parts(at, len) }, row: row as usize, pixel: pixel as usize })
+    };
+    let planes = (plane(&y, row, 1), plane(&u, color_row, color_pixel), plane(&v, color_row, color_pixel));
+    let (width, height) = (width as usize, height as usize);
+    let (Some(y), Some(u), Some(v)) = planes else { return };
+    // SAFETY: only this thread knows the array, and nothing calls into Java while it's borrowed.
+    if let Ok(mut out) = unsafe { env.get_array_elements_critical(&out, ReleaseMode::CopyBack) }
+        && out.len() >= width * height * 3 / 2
+    {
+        // SAFETY: i8 and u8 are the same size, and it's as long as it says.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), width * height * 3 / 2) };
+        upright([y, u, v], width, height, degrees as usize, out);
     }
 }
 

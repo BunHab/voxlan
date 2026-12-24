@@ -7,6 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::*;
+use objc2_core_foundation::CGAffineTransform;
 use objc2_core_graphics::CGColorSpace;
 use objc2_core_image::{CIContext, CIImage};
 use objc2_core_media::CMSampleBuffer;
@@ -15,7 +16,8 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use std::any::Any;
 use std::sync::mpsc;
 
-const QUALITY: f64 = 0.6;
+/// What the camera is asked for. Smaller pictures are made from it.
+const HEIGHT: u32 = 720;
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -27,6 +29,7 @@ struct Ivars {
     context: Retained<CIContext>,
     space: objc2_core_foundation::CFRetained<CGColorSpace>,
     options: Retained<NSDictionary<NSString, AnyObject>>,
+    scale: f64,
 }
 
 define_class!(
@@ -44,7 +47,7 @@ define_class!(
             follow_rotation(connection);
             // AVFoundation drops frames that arrive while we're still in here.
             if let Some(jpeg) = self.encode(sample) {
-                (self.ivars().push)(&jpeg);
+                (self.ivars().push)(jpeg);
             }
         }
     }
@@ -56,7 +59,10 @@ impl Frames {
         // SAFETY: the sample buffer is valid for the callback; Core Image only reads from it.
         unsafe {
             let buffer = sample.image_buffer()?;
-            let image = CIImage::imageWithCVImageBuffer(&buffer);
+            let mut image = CIImage::imageWithCVImageBuffer(&buffer);
+            if v.scale < 1.0 {
+                image = image.imageByApplyingTransform(CGAffineTransform { a: v.scale, b: 0.0, c: 0.0, d: v.scale, tx: 0.0, ty: 0.0 });
+            }
             v.context.JPEGRepresentationOfImage_colorSpace_options(&image, &v.space, &v.options).map(|d| d.to_vec())
         }
     }
@@ -79,7 +85,7 @@ impl Drop for Session {
     }
 }
 
-pub fn start(front: bool, push: OnJpeg, _fail: OnError) -> Result<Box<dyn Any + Send>, String> {
+pub fn start(front: bool, (height, quality): (u32, u32), push: OnJpeg, _fail: OnError) -> Result<Box<dyn Any + Send>, String> {
     let (tx, granted) = mpsc::channel();
     rune::Camera::request_permission(move |p| {
         let _ = tx.send(p == rune::MediaPermission::Granted);
@@ -101,9 +107,9 @@ pub fn start(front: bool, push: OnJpeg, _fail: OnError) -> Result<Box<dyn Any + 
         output.setAlwaysDiscardsLateVideoFrames(true);
 
         let space = CGColorSpace::new_device_rgb().ok_or("no RGB color space")?;
-        let quality = NSNumber::new_f64(QUALITY);
+        let quality = NSNumber::new_f64(quality as f64 / 100.0);
         let options = NSDictionary::from_slices(&[kCGImageDestinationLossyCompressionQuality], &[&**quality as &AnyObject]);
-        let frames = Frames::alloc().set_ivars(Ivars { push, context: CIContext::context(), space, options });
+        let frames = Frames::alloc().set_ivars(Ivars { push, context: CIContext::context(), space, options, scale: height as f64 / HEIGHT as f64 });
         let frames: Retained<Frames> = msg_send![super(frames), init];
         let queue = DispatchQueue::new("app.voxlan.camera", None);
         output.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*frames)), Some(&queue));

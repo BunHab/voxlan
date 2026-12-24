@@ -11,27 +11,28 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
-import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Range
+import android.util.Size
 import android.view.Display
 import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 
-/** 720p from one of the phone's cameras, turned upright and squeezed to JPEG. */
-class Camera(context: Context, private val front: Boolean) {
+/** Pictures about [height] tall from one of the phone's cameras, turned upright and squeezed to JPEG. */
+class Camera(context: Context, private val front: Boolean, private val height: Int, private val quality: Int) {
     private val manager = context.getSystemService(CameraManager::class.java)
     private val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
     private val thread = HandlerThread("voxlan-camera").apply { start() }
     private val handler = Handler(thread.looper)
-    private val reader = ImageReader.newInstance(WIDTH, HEIGHT, ImageFormat.YUV_420_888, 2)
+    private var reader: ImageReader? = null
+    private var speed: Range<Int>? = null
     private var device: CameraDevice? = null
     private var sensor = 0
     @Volatile private var closed = false
 
-    private var upright = ByteArray(WIDTH * HEIGHT * 3 / 2)
-    private var luma = ByteArray(0)
-    private var chroma = ByteArray(0)
+    private var upright = ByteArray(0)
     private val jpeg = ByteArrayOutputStream(128 * 1024)
 
     @SuppressLint("MissingPermission")
@@ -41,8 +42,14 @@ class Camera(context: Context, private val front: Boolean) {
             val id = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == facing }
                 ?: manager.cameraIdList.firstOrNull()
                 ?: return fail("This phone has no camera voxlan can use.")
-            sensor = manager.getCameraCharacteristics(id)[CameraCharacteristics.SENSOR_ORIENTATION] ?: 0
-            reader.setOnImageAvailableListener({ grab() }, handler)
+            val about = manager.getCameraCharacteristics(id)
+            sensor = about[CameraCharacteristics.SENSOR_ORIENTATION] ?: 0
+            // Left alone, it slows down to let in more light.
+            speed = about[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]?.filter { it.upper == 30 }?.maxByOrNull { it.lower }
+            val sizes = about[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+            val size = sizes.filter { it.width * 9 == it.height * 16 }.minByOrNull { abs(it.height - height) } ?: Size(1280, 720)
+            upright = ByteArray(size.width * size.height * 3 / 2)
+            reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2).apply { setOnImageAvailableListener({ grab() }, handler) }
             manager.openCamera(id, opened, handler)
         } catch (e: Exception) {
             fail("Couldn't open the camera.")
@@ -53,7 +60,7 @@ class Camera(context: Context, private val front: Boolean) {
         closed = true
         handler.post {
             device?.close()
-            reader.close()
+            reader?.close()
             thread.quitSafely()
         }
     }
@@ -68,7 +75,7 @@ class Camera(context: Context, private val front: Boolean) {
             device = d
             try {
                 @Suppress("DEPRECATION")
-                d.createCaptureSession(listOf(reader.surface), streaming, handler)
+                d.createCaptureSession(listOf(reader!!.surface), streaming, handler)
             } catch (e: Exception) {
                 fail("Couldn't start the camera.")
             }
@@ -89,9 +96,14 @@ class Camera(context: Context, private val front: Boolean) {
         override fun onConfigured(session: CameraCaptureSession) {
             if (closed) return
             try {
-                val request = session.device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                request.addTarget(reader.surface)
+                // For recording, phones hold frames back to steady the picture.
+                val request = session.device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                request.addTarget(reader!!.surface)
                 request[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                request[CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE] = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                request[CaptureRequest.NOISE_REDUCTION_MODE] = CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                request[CaptureRequest.EDGE_MODE] = CaptureRequest.EDGE_MODE_FAST
+                speed?.let { request[CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE] = it }
                 session.setRepeatingRequest(request.build(), null, handler)
             } catch (e: Exception) {
                 fail("Couldn't start the camera.")
@@ -103,59 +115,16 @@ class Camera(context: Context, private val front: Boolean) {
 
     private fun grab() {
         if (closed) return
-        val image = reader.acquireLatestImage() ?: return
-        val turn = image.use {
+        val image = reader?.acquireLatestImage() ?: return
+        val (w, h) = image.use {
             val screen = display.rotation * 90
             val turn = if (front) (sensor + screen) % 360 else (sensor - screen + 360) % 360
-            turnUpright(it, turn)
-            turn
+            val (y, u, v) = it.planes
+            Phone.upright(y.buffer, u.buffer, v.buffer, y.rowStride, u.rowStride, u.pixelStride, it.width, it.height, turn, upright)
+            if (turn % 180 == 0) it.width to it.height else it.height to it.width
         }
-        val (w, h) = if (turn % 180 == 0) WIDTH to HEIGHT else HEIGHT to WIDTH
         jpeg.reset()
-        YuvImage(upright, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 60, jpeg)
-        // Waits while the network catches up. Newer frames replace older ones in the meantime.
+        YuvImage(upright, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), quality, jpeg)
         Phone.jpeg(jpeg.toByteArray())
-    }
-
-    /** Copies the frame into [upright] as NV21, rotating on the way so it's only touched once. */
-    private fun turnUpright(image: Image, turn: Int) {
-        val (y, u, v) = image.planes
-        luma = y.buffer.let { b -> luma.fit(b.remaining()).also { b.get(it, 0, b.remaining()) } }
-        rotate(WIDTH, HEIGHT, turn, 0, 1) { sx, sy, at -> upright[at] = luma[sy * y.rowStride + sx * y.pixelStride] }
-
-        val vs = v.buffer.remaining()
-        val us = u.buffer.remaining()
-        chroma = chroma.fit(vs + us)
-        v.buffer.get(chroma, 0, vs)
-        u.buffer.get(chroma, vs, us)
-        rotate(WIDTH / 2, HEIGHT / 2, turn, WIDTH * HEIGHT, 2) { sx, sy, at ->
-            upright[at] = chroma[sy * v.rowStride + sx * v.pixelStride]
-            upright[at + 1] = chroma[vs + sy * u.rowStride + sx * u.pixelStride]
-        }
-    }
-
-    private fun ByteArray.fit(n: Int) = if (size >= n) this else ByteArray(n)
-
-    /** Visits every output pixel in order, with where it comes from in a [w] by [h] source. */
-    private inline fun rotate(w: Int, h: Int, turn: Int, start: Int, step: Int, put: (Int, Int, Int) -> Unit) {
-        val outW = if (turn % 180 == 0) w else h
-        val outH = if (turn % 180 == 0) h else w
-        var at = start
-        for (oy in 0 until outH) {
-            for (ox in 0 until outW) {
-                when (turn) {
-                    90 -> put(oy, h - 1 - ox, at)
-                    180 -> put(w - 1 - ox, h - 1 - oy, at)
-                    270 -> put(w - 1 - oy, ox, at)
-                    else -> put(ox, oy, at)
-                }
-                at += step
-            }
-        }
-    }
-
-    private companion object {
-        const val WIDTH = 1280
-        const val HEIGHT = 720
     }
 }

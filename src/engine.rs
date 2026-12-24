@@ -46,6 +46,8 @@ pub struct ReceiveView {
     pub outputs: Vec<Output>,
     pub output: Option<Output>,
     pub camera_url: Option<String>,
+    /// Camera frames that came in over the last second.
+    pub fps: u32,
     /// The phone is playing through the speakers right now.
     pub listening: bool,
     /// voxlan's own microphone could be added to this computer, but hasn't been.
@@ -300,7 +302,11 @@ impl Engine {
     /// Plays the phone through the speakers as it comes in, on top of where it already goes.
     pub fn toggle_listen(&self) {
         *self.inner.trouble.lock().unwrap() = None;
-        self.inner.listen.fetch_xor(true, Relaxed);
+        match self.view() {
+            // That's where it goes to begin with.
+            View::Receive(ReceiveView { output: Some(o), .. }) if !o.cable => self.inner.store.update(|s| s.output = None),
+            _ => drop(self.inner.listen.fetch_xor(true, Relaxed)),
+        }
         self.inner.bell.ring();
     }
 
@@ -423,6 +429,8 @@ struct Work {
     /// For listening in.
     ear: Option<Speaker>,
     previewing: Arc<AtomicBool>,
+    /// When the camera's frames were last counted, how many there had been, and the rate since.
+    frames: Option<(Instant, u64, u32)>,
     last_live: Option<Instant>,
     live: bool,
     /// What Android was last told about quitting.
@@ -485,15 +493,15 @@ impl Work {
             }
         }
 
-        let want = *e.inner.camera.lock().unwrap();
-        if self.camera.as_ref().map(|c| c.front) != want {
+        let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.video));
+        if self.camera.as_ref().map(|c| c.settings) != want {
             self.camera = None;
             match want {
                 None => s.camera_off(),
-                Some(front) => {
+                Some(settings) => {
                     s.camera_on();
                     let to = Arc::downgrade(s);
-                    let push = Arc::new(move |jpeg: &[u8]| {
+                    let push = Arc::new(move |jpeg: Vec<u8>| {
                         if let Some(s) = to.upgrade() {
                             s.push_jpeg(jpeg);
                         }
@@ -506,7 +514,7 @@ impl Work {
                         }
                         complain(why);
                     });
-                    match Camera::start(front, push, fail.clone()) {
+                    match Camera::start(settings, push, fail.clone()) {
                         Ok(c) => self.camera = Some(c),
                         Err(why) => {
                             s.camera_off();
@@ -521,7 +529,7 @@ impl Work {
             muted: e.inner.muted.load(Relaxed),
             tuning: settings.tuning,
             patience: settings.patience,
-            camera: self.camera.as_ref().map(|c| c.front),
+            camera: self.camera.as_ref().map(|c| c.settings.0),
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
     }
@@ -612,7 +620,15 @@ impl Work {
         } else if !show {
             self.previewing.store(false, Relaxed);
         }
-        let camera_url = h.feed().on().then(|| e.camera_url()).flatten();
+        let feed = h.feed();
+        let camera_url = feed.on().then(|| e.camera_url()).flatten();
+        let (since, before, _) = *self.frames.get_or_insert((Instant::now(), feed.count(), 0));
+        if since.elapsed() >= Duration::from_secs(1) {
+            let rate = feed.count().saturating_sub(before) as f32 / since.elapsed().as_secs_f32();
+            self.frames = Some((Instant::now(), feed.count(), rate.round() as u32));
+        }
+
+        let out_loud = self.speaker.is_some() && output.as_ref().is_some_and(|o| !o.cable);
 
         View::Receive(ReceiveView {
             address: self.address.clone(),
@@ -620,7 +636,8 @@ impl Work {
             outputs: self.outputs.clone(),
             output,
             camera_url,
-            listening: self.ear.is_some(),
+            fps: self.frames.map_or(0, |(.., rate)| rate),
+            listening: self.ear.is_some() || out_loud,
             can_add_mic: self.can_add_mic(),
             trouble,
         })

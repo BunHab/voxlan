@@ -193,6 +193,6 @@ mod tests {
         fields.insert("boost_db".into(), 6.into());
         let new: Settings = serde_json::from_value(json).unwrap();
         assert_eq!((new.secret, new.patience), (old.secret, 0));
-        assert_eq!(new.tuning, Tuning { boost_db: 6, denoise: 0 });
+        assert_eq!(new.tuning, Tuning { boost_db: 6, ..Default::default() });
     }
 }

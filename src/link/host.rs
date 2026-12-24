@@ -106,6 +106,11 @@ impl Feed {
         (s.count > seen).then(|| s.jpeg.clone().map(|j| (s.count, j))).flatten()
     }
 
+    /// How many frames there have been.
+    pub fn count(&self) -> u64 {
+        self.state.lock().unwrap().count
+    }
+
     /// Returns true when this frame started the feed.
     fn put(&self, from: u32, jpeg: Vec<u8>) -> bool {
         let mut s = self.state.lock().unwrap();
@@ -329,7 +334,11 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
                     return Err(io::Error::other("camera frame too large"));
                 }
                 jpeg.extend(part);
-                if !last || !shared.feed.put(source.session, std::mem::take(&mut jpeg)) {
+                if !last {
+                    continue;
+                }
+                source.channel.send(&Msg::Seen)?;
+                if !shared.feed.put(source.session, std::mem::take(&mut jpeg)) {
                     continue;
                 }
             }
@@ -338,6 +347,7 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
                 jpeg.clear();
                 shared.feed.end(source.session);
             }
+            Msg::Seen => continue,
             Msg::Ping => {
                 source.channel.send(&Msg::Ping)?;
                 if !source.live() && started.elapsed() > PAIRING_TIMEOUT {

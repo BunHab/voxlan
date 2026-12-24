@@ -66,6 +66,7 @@ fn serve(c: &TcpStream, port: u16, feed: &Feed, stop: &AtomicBool) -> io::Result
             host = v.trim().to_owned();
         }
     }
+    c.set_nodelay(true)?;
     let mut c = c;
     // A web page could point its own domain at 127.0.0.1 to peek; its Host header gives it away.
     let local = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
@@ -74,15 +75,16 @@ fn serve(c: &TcpStream, port: u16, feed: &Feed, stop: &AtomicBool) -> io::Result
     }
     c.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\
-          Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+          Cache-Control: no-store\r\nConnection: close\r\n\r\n--frame\r\n",
     )?;
     let mut seen = 0;
     while !stop.load(Relaxed) {
         if let Some((n, jpeg)) = feed.next(seen, Duration::from_secs(1)) {
             seen = n;
-            write!(c, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len())?;
+            write!(c, "Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len())?;
             c.write_all(&jpeg)?;
-            c.write_all(b"\r\n")?;
+            // Browsers only show a frame once they've seen where it ends.
+            c.write_all(b"\r\n--frame\r\n")?;
         }
     }
     Ok(())

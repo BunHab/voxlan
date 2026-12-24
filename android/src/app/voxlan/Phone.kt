@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
 import kotlin.system.exitProcess
 
 /** What `src/android.rs` talks to. Its calls come from any thread and get moved to the main one. */
@@ -28,7 +29,7 @@ object Phone {
     private var activity = WeakReference<Activity>(null)
     var wantsMic = false
         private set
-    private var wantsCamera: Boolean? = null
+    private var wantsCamera: (() -> Camera)? = null
     private var camera: Camera? = null
     /** Milliseconds voxlan stays open from here, unless something happens. Negative is forever. */
     var quitIn = -1L
@@ -43,6 +44,10 @@ object Phone {
     @JvmStatic external fun streamed(stream: Long): Int
     @JvmStatic external fun closeStream(stream: Long)
     @JvmStatic external fun jpeg(frame: ByteArray)
+    /** Writes a camera picture to [out] as NV21, turned clockwise by [degrees]. */
+    @JvmStatic external fun upright(
+        y: ByteBuffer, u: ByteBuffer, v: ByteBuffer, row: Int, colorRow: Int, colorPixel: Int, width: Int, height: Int, degrees: Int, out: ByteArray,
+    )
     @JvmStatic external fun failed(camera: Boolean, why: String)
 
     fun open(a: Activity) {
@@ -63,8 +68,8 @@ object Phone {
         MicService.current?.listen(false)
     }
 
-    @JvmStatic fun startCamera(front: Boolean) = post {
-        wantsCamera = front
+    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int) = post {
+        wantsCamera = { Camera(app, front, height, quality) }
         if (allowed(CAMERA, ASK_CAMERA)) runCamera()
     }
 
@@ -138,9 +143,9 @@ object Phone {
     }
 
     private fun runCamera() {
-        val front = wantsCamera ?: return
+        val make = wantsCamera ?: return
         camera?.close()
-        camera = Camera(app, front).also { it.open() }
+        camera = make().also { it.open() }
     }
 
     private fun allowed(permission: String, request: Int): Boolean {

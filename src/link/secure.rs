@@ -76,6 +76,8 @@ pub enum Msg {
     Ping,
     /// To the phone it's a request, from the phone it's how things are.
     Tuning(Tuning),
+    /// A whole JPEG made it across.
+    Seen,
 }
 
 fn read_frame(s: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -172,7 +174,8 @@ impl Channel {
             Msg::Video(true, b) => (3, b),
             Msg::VideoOff => (4, &[]),
             Msg::Ping => (5, &[]),
-            Msg::Tuning(t) => (6, &[t.boost_db as u8, t.denoise]),
+            Msg::Tuning(t) => (6, &[t.boost_db as u8, t.denoise, t.video]),
+            Msg::Seen => (7, &[]),
         };
         self.send_raw(kind, body)
     }
@@ -239,7 +242,11 @@ impl Reader<'_> {
             2 => Msg::Video(false, body),
             3 => Msg::Video(true, body),
             4 => Msg::VideoOff,
-            6 if body.len() >= 2 => Msg::Tuning(Tuning { boost_db: body[0] as i8, denoise: body[1] }.limited()),
+            6 if body.len() >= 2 => {
+                let video = body.get(2).copied().unwrap_or(Tuning::default().video);
+                Msg::Tuning(Tuning { boost_db: body[0] as i8, denoise: body[1], video }.limited())
+            }
+            7 => Msg::Seen,
             // Unknown kinds come from newer versions. Harmless.
             _ => Msg::Ping,
         })

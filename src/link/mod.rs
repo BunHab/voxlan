@@ -11,6 +11,7 @@ pub mod secure;
 pub mod sender;
 
 use crate::audio::denoise::STRONGEST;
+use crate::camera::QUALITIES;
 use serde::{Deserialize, Serialize};
 
 pub const RATE: u32 = 48_000;
@@ -24,19 +25,27 @@ pub const PROBE_PORT: u16 = 47_800;
 /// Preferred port for streams. Falls back to any free one, which discovery then reports.
 pub const STREAM_PORT: u16 = 47_801;
 
-/// How the phone treats its microphone. Either end can change it, and the phone remembers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// How the phone treats its microphone and camera. Either end can change it, and the phone remembers.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tuning {
     pub boost_db: i8,
     /// How hard to take out noise, from 0 (not at all) to [`STRONGEST`].
     pub denoise: u8,
+    /// Which of [`crate::camera::QUALITIES`] to film in.
+    pub video: u8,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning { boost_db: 0, denoise: 0, video: 1 }
+    }
 }
 
 impl Tuning {
     /// Within reason, whatever the other end says.
     pub fn limited(self) -> Tuning {
-        Tuning { boost_db: self.boost_db.clamp(-12, 36), denoise: self.denoise.min(STRONGEST) }
+        Tuning { boost_db: self.boost_db.clamp(-12, 36), denoise: self.denoise.min(STRONGEST), video: self.video.min(QUALITIES.len() as u8 - 1) }
     }
 }
 
