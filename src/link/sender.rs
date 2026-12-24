@@ -5,6 +5,7 @@ use super::secure::{self, Channel, Me, Msg};
 use super::{FRAME, Notify, Tuning};
 use crate::audio::denoise::Denoiser;
 use crate::audio::output::soften;
+use crate::camera::RATES;
 use crate::store::Store;
 use std::collections::HashSet;
 use std::io;
@@ -63,6 +64,8 @@ struct Film {
     /// Replaced by a newer one if it's still here by then.
     next: Option<Vec<u8>>,
     unseen: u32,
+    /// How many of those there can be at the rate they come in.
+    most: u32,
     /// Older computers don't say what they've seen.
     says: bool,
     /// That was the last of it. Goes the same way, so no frame can come after.
@@ -70,8 +73,9 @@ struct Film {
     over: bool,
 }
 
-/// One arriving while the next is on its way.
-const MAX_UNSEEN: u32 = 2;
+/// Frames may be under way for this long, which keeps them coming over a slow Wi-Fi without
+/// letting them pile up.
+const UNDER_WAY_MS: u32 = 50;
 
 impl Line {
     fn live(&self) -> bool {
@@ -87,7 +91,7 @@ impl Line {
     fn roll(&self) {
         loop {
             let film = self.film.lock().unwrap();
-            let mut film = self.filmed.wait_while(film, |f| !f.over && !f.off && (f.next.is_none() || f.says && f.unseen >= MAX_UNSEEN)).unwrap();
+            let mut film = self.filmed.wait_while(film, |f| !f.over && !f.off && (f.next.is_none() || f.says && f.unseen >= f.most)).unwrap();
             if film.over {
                 return;
             }
@@ -276,7 +280,8 @@ impl Sender {
         if self.0.camera.load(Relaxed)
             && let Some(line) = self.0.live_line()
         {
-            line.film(|f| f.next = Some(jpeg));
+            let rate = RATES[self.0.store.get().tuning.rate as usize];
+            line.film(|f| (f.next, f.most) = (Some(jpeg), (rate * UNDER_WAY_MS / 1000).max(2)));
         }
     }
 

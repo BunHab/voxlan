@@ -11,7 +11,7 @@ pub mod secure;
 pub mod sender;
 
 use crate::audio::denoise::STRONGEST;
-use crate::camera::QUALITIES;
+use crate::camera::{HEIGHTS, RATES};
 use serde::{Deserialize, Serialize};
 
 pub const RATE: u32 = 48_000;
@@ -32,20 +32,27 @@ pub struct Tuning {
     pub boost_db: i8,
     /// How hard to take out noise, from 0 (not at all) to [`STRONGEST`].
     pub denoise: u8,
-    /// Which of [`crate::camera::QUALITIES`] to film in.
-    pub video: u8,
+    /// Which of [`HEIGHTS`] to film in.
+    pub size: u8,
+    /// Which of [`RATES`] to film at.
+    pub rate: u8,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { boost_db: 0, denoise: 0, video: 1 }
+        Tuning { boost_db: 0, denoise: 0, size: 3, rate: 1 }
     }
 }
 
 impl Tuning {
     /// Within reason, whatever the other end says.
     pub fn limited(self) -> Tuning {
-        Tuning { boost_db: self.boost_db.clamp(-12, 36), denoise: self.denoise.min(STRONGEST), video: self.video.min(QUALITIES.len() as u8 - 1) }
+        Tuning {
+            boost_db: self.boost_db.clamp(-12, 36),
+            denoise: self.denoise.min(STRONGEST),
+            size: self.size.min(HEIGHTS.len() as u8 - 1),
+            rate: self.rate.min(RATES.len() as u8 - 1),
+        }
     }
 }
 

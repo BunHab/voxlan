@@ -174,7 +174,7 @@ impl Channel {
             Msg::Video(true, b) => (3, b),
             Msg::VideoOff => (4, &[]),
             Msg::Ping => (5, &[]),
-            Msg::Tuning(t) => (6, &[t.boost_db as u8, t.denoise, t.video]),
+            Msg::Tuning(t) => (6, &[t.boost_db as u8, t.denoise, t.size, t.rate]),
             Msg::Seen => (7, &[]),
         };
         self.send_raw(kind, body)
@@ -243,8 +243,9 @@ impl Reader<'_> {
             3 => Msg::Video(true, body),
             4 => Msg::VideoOff,
             6 if body.len() >= 2 => {
-                let video = body.get(2).copied().unwrap_or(Tuning::default().video);
-                Msg::Tuning(Tuning { boost_db: body[0] as i8, denoise: body[1], video }.limited())
+                let usual = Tuning::default();
+                let at = |i: usize, or: u8| body.get(i).copied().unwrap_or(or);
+                Msg::Tuning(Tuning { boost_db: body[0] as i8, denoise: body[1], size: at(2, usual.size), rate: at(3, usual.rate) }.limited())
             }
             7 => Msg::Seen,
             // Unknown kinds come from newer versions. Harmless.

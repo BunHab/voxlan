@@ -1,6 +1,6 @@
 //! AVFoundation in, Core Image JPEGs out. Used by macOS and iOS alike.
 
-use super::OnJpeg;
+use super::{Format, OnJpeg, RATE_NOW};
 use crate::audio::capture::OnError;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
@@ -10,14 +10,12 @@ use objc2_av_foundation::*;
 use objc2_core_foundation::CGAffineTransform;
 use objc2_core_graphics::CGColorSpace;
 use objc2_core_image::{CIContext, CIImage};
-use objc2_core_media::CMSampleBuffer;
+use objc2_core_media::{CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use std::any::Any;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc;
-
-/// What the camera is asked for. Smaller pictures are made from it.
-const HEIGHT: u32 = 720;
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -29,7 +27,9 @@ struct Ivars {
     context: Retained<CIContext>,
     space: objc2_core_foundation::CFRetained<CGColorSpace>,
     options: Retained<NSDictionary<NSString, AnyObject>>,
-    scale: f64,
+    height: u32,
+    /// How tall the camera's own pictures are.
+    filmed: AtomicU32,
 }
 
 define_class!(
@@ -60,8 +60,9 @@ impl Frames {
         unsafe {
             let buffer = sample.image_buffer()?;
             let mut image = CIImage::imageWithCVImageBuffer(&buffer);
-            if v.scale < 1.0 {
-                image = image.imageByApplyingTransform(CGAffineTransform { a: v.scale, b: 0.0, c: 0.0, d: v.scale, tx: 0.0, ty: 0.0 });
+            let scale = v.height as f64 / v.filmed.load(Relaxed) as f64;
+            if scale < 1.0 {
+                image = image.imageByApplyingTransform(CGAffineTransform { a: scale, b: 0.0, c: 0.0, d: scale, tx: 0.0, ty: 0.0 });
             }
             v.context.JPEGRepresentationOfImage_colorSpace_options(&image, &v.space, &v.options).map(|d| d.to_vec())
         }
@@ -85,7 +86,7 @@ impl Drop for Session {
     }
 }
 
-pub fn start(front: bool, (height, quality): (u32, u32), push: OnJpeg, _fail: OnError) -> Result<Box<dyn Any + Send>, String> {
+pub fn start(front: bool, want: Format, push: OnJpeg, _fail: OnError) -> Result<Box<dyn Any + Send>, String> {
     let (tx, granted) = mpsc::channel();
     rune::Camera::request_permission(move |p| {
         let _ = tx.send(p == rune::MediaPermission::Granted);
@@ -107,9 +108,9 @@ pub fn start(front: bool, (height, quality): (u32, u32), push: OnJpeg, _fail: On
         output.setAlwaysDiscardsLateVideoFrames(true);
 
         let space = CGColorSpace::new_device_rgb().ok_or("no RGB color space")?;
-        let quality = NSNumber::new_f64(quality as f64 / 100.0);
+        let quality = NSNumber::new_f64(want.quality as f64 / 100.0);
         let options = NSDictionary::from_slices(&[kCGImageDestinationLossyCompressionQuality], &[&**quality as &AnyObject]);
-        let frames = Frames::alloc().set_ivars(Ivars { push, context: CIContext::context(), space, options, scale: height as f64 / HEIGHT as f64 });
+        let frames = Frames::alloc().set_ivars(Ivars { push, context: CIContext::context(), space, options, height: want.height, filmed: AtomicU32::new(720) });
         let frames: Retained<Frames> = msg_send![super(frames), init];
         let queue = DispatchQueue::new("app.voxlan.camera", None);
         output.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*frames)), Some(&queue));
@@ -125,6 +126,9 @@ pub fn start(front: bool, (height, quality): (u32, u32), push: OnJpeg, _fail: On
         if ok {
             session.addInput(&input);
             session.addOutput(&output);
+            if let Some(height) = choose(&device, want) {
+                frames.ivars().filmed.store(height, Relaxed);
+            }
         }
         session.commitConfiguration();
         if !ok {
@@ -133,6 +137,33 @@ pub fn start(front: bool, (height, quality): (u32, u32), push: OnJpeg, _fail: On
         watch_rotation();
         session.startRunning();
         Ok(Box::new(Session { session, _frames: frames, _queue: queue }))
+    }
+}
+
+/// Has the camera film at the rate asked for, or as close as it gets, in the smallest size that
+/// doesn't have to be blown up. Returns how tall that is.
+unsafe fn choose(device: &AVCaptureDevice, want: Format) -> Option<u32> {
+    // SAFETY: only formats and rates the device lists are set, while holding its lock.
+    unsafe {
+        let formats = device.formats();
+        let options = formats.iter().filter_map(|f| {
+            let size = CMVideoFormatDescriptionGetDimensions(&f.formatDescription());
+            let rates = f.videoSupportedFrameRateRanges();
+            let fastest = rates.iter().max_by(|a, b| a.maxFrameRate().total_cmp(&b.maxFrameRate()))?;
+            (size.width * 9 == size.height * 16).then_some((f, fastest, size.height))
+        });
+        let (format, fastest, height) = options.max_by_key(|(_, fastest, height)| {
+            let enough = *height >= want.height as i32;
+            ((fastest.maxFrameRate().round() as u32).min(want.rate), enough, if enough { -height } else { *height })
+        })?;
+        device.lockForConfiguration().ok()?;
+        device.setActiveFormat(&format);
+        let most = fastest.maxFrameRate().round() as u32;
+        let pause = if most > want.rate { CMTime::new(1, want.rate as i32) } else { fastest.minFrameDuration() };
+        device.setActiveVideoMinFrameDuration(pause);
+        device.unlockForConfiguration();
+        RATE_NOW.store(most.min(want.rate), Relaxed);
+        Some(height as u32)
     }
 }
 
@@ -181,7 +212,6 @@ fn watch_rotation() {
 #[cfg(target_os = "ios")]
 #[allow(deprecated)] // The replacement needs iOS 17.
 fn follow_rotation(connection: &AVCaptureConnection) {
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     if FRAMES.fetch_add(1, Relaxed).is_multiple_of(15) {
         watch_rotation();

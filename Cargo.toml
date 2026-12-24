@@ -41,7 +41,7 @@ objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2-foundation = "0.3"
-objc2-av-foundation = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-image = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"

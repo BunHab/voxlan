@@ -16,7 +16,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import java.lang.ref.WeakReference
-import java.nio.ByteBuffer
 import kotlin.system.exitProcess
 
 /** What `src/android.rs` talks to. Its calls come from any thread and get moved to the main one. */
@@ -44,10 +43,8 @@ object Phone {
     @JvmStatic external fun streamed(stream: Long): Int
     @JvmStatic external fun closeStream(stream: Long)
     @JvmStatic external fun jpeg(frame: ByteArray)
-    /** Writes a camera picture to [out] as NV21, turned clockwise by [degrees]. */
-    @JvmStatic external fun upright(
-        y: ByteBuffer, u: ByteBuffer, v: ByteBuffer, row: Int, colorRow: Int, colorPixel: Int, width: Int, height: Int, degrees: Int, out: ByteArray,
-    )
+    /** How many pictures a second the camera settled on. */
+    @JvmStatic external fun filming(rate: Int)
     @JvmStatic external fun failed(camera: Boolean, why: String)
 
     fun open(a: Activity) {
@@ -68,8 +65,8 @@ object Phone {
         MicService.current?.listen(false)
     }
 
-    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int) = post {
-        wantsCamera = { Camera(app, front, height, quality) }
+    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int, rate: Int) = post {
+        wantsCamera = { Camera(app, front, height, quality, rate) }
         if (allowed(CAMERA, ASK_CAMERA)) runCamera()
     }
 
