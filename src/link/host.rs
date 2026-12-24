@@ -138,6 +138,8 @@ struct Shared {
     sources: Mutex<Vec<Arc<Source>>>,
     feed: Arc<Feed>,
     listening: AtomicBool,
+    /// Nothing goes to the microphone for now.
+    hushed: AtomicBool,
     stop: AtomicBool,
     notify: Notify,
 }
@@ -161,6 +163,7 @@ impl Host {
             sources: Mutex::default(),
             feed: Arc::default(),
             listening: AtomicBool::new(false),
+            hushed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             notify,
         });
@@ -200,12 +203,23 @@ impl Host {
 
     /// Something the audio output can pull from without holding on to the host.
     pub fn mixer(&self) -> impl Fn(&mut [f32]) + Send + Sync + 'static {
-        self.pull(|s| &s.jitter)
+        let (shared, all) = (self.shared.clone(), self.pull(|s| &s.jitter));
+        move |out| {
+            // Pulled either way, so it's still up to date afterwards.
+            all(out);
+            if shared.hushed.load(Relaxed) {
+                out.fill(0.0);
+            }
+        }
     }
 
     /// The same sound again, while [`Host::listen`] is on.
     pub fn ear(&self) -> impl Fn(&mut [f32]) + Send + Sync + 'static {
         self.pull(|s| &s.ear)
+    }
+
+    pub fn hush(&self, on: bool) {
+        self.shared.hushed.store(on, Relaxed);
     }
 
     pub fn listen(&self, on: bool) {

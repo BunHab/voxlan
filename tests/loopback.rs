@@ -106,6 +106,12 @@ fn listening_in_is_separate_from_the_microphone() {
         out.iter_mut().zip(other).for_each(|(o, m)| *o = o.abs().min(m.abs()));
     };
     assert!(rms(&hear(both, &s, 1000)[RATE as usize / 2..]) > 0.2);
+    // Muted for other apps, but not for whoever is testing.
+    h.hush(true);
+    assert_eq!(rms(&hear(h.mixer(), &s, 200)), 0.0);
+    assert!(rms(&hear(h.ear(), &s, 1000)[RATE as usize / 2..]) > 0.2);
+    h.hush(false);
+    assert!(rms(&hear(h.mixer(), &s, 1000)[RATE as usize / 2..]) > 0.2);
     h.listen(false);
     assert_eq!(rms(&hear(h.ear(), &s, 200)), 0.0);
 }

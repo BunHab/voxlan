@@ -6,7 +6,7 @@ use crate::link::Tuning;
 use crate::link::sender::Phase;
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, TextInput,
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, Switch, TextInput,
 };
 
 static MARK: Icon = Icon {
@@ -34,6 +34,14 @@ static CLOSE: Icon =
 
 /// How tall the top of a Mac's window is. Its own buttons end up in the middle of that.
 pub const TITLEBAR: f32 = 52.0;
+/// The same for windows that keep their buttons outside.
+const HEADER: f32 = 54.0;
+
+/// How tall the window has to be to show all of the stage and what's below it.
+pub fn height(parts: [f32; 2]) -> f32 {
+    let top = if cfg!(target_os = "macos") { TITLEBAR } else { HEADER };
+    (top + 16.0 + parts[0] + 12.0 + parts[1] + 20.0).ceil()
+}
 
 fn kit(dark: bool) -> Kit {
     let c = Color::srgb;
@@ -78,7 +86,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .build(&k)
                 .key("settings"),
         );
-    let header = if lights > 0.0 { header.h(TITLEBAR).pl((lights - 6.0).max(0.0)) } else { header };
+    let header = match lights {
+        l if l > 0.0 => header.h(TITLEBAR).pl((l - 6.0).max(0.0)),
+        _ if SENDS_BY_DEFAULT => header,
+        _ => header.h(HEADER - 18.0),
+    };
 
     let body = match &s.view {
         _ if s.settings => settings(s, &k, &mut layer),
@@ -88,6 +100,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let page = col()
         .w_full()
         .h_full()
+        .on_layout_tx(|s: &mut State, [_, _, wide, _], tx| {
+            s.wide = wide;
+            tx.live_only();
+        })
         .fill(k.c.bg_base)
         .pt(top + if lights > 0.0 { 0.0 } else { 18.0 })
         .pr(20.0 + right)
@@ -118,9 +134,22 @@ fn title(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(big(22.0)).color(k.c.text_base).align(Align::Center).wrap()
 }
 
+fn pile() -> El {
+    col().w_full().items_center().gap(12.0)
+}
+
 /// The middle of the window, which is where whatever matters right now goes.
-fn stage() -> El {
-    col().w_full().grow(1.0).center().gap(12.0)
+fn stage(what: El) -> El {
+    col().w_full().grow(1.0).center().child(fitted(0, what))
+}
+
+/// A computer's window is as tall as the stage and what's below it need. Where the screen is too
+/// small for that, it scrolls.
+fn fitted(part: usize, what: El) -> El {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return what;
+    }
+    col().key(format!("part-{part}")).w_full().items_center().child(what).on_layout_tx(move |s: &mut State, [.., tall], tx| s.fit(part, tall, tx))
 }
 
 /// The digits both people compare.
@@ -151,7 +180,7 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
     let page = col().w_full().grow(1.0).min_h(0.0).gap(12.0).px(2.0).key("receive").scroll(ScrollSpec::default()).children(trouble(k, &v.trouble));
     // One question at a time.
     if let Some(p) = v.phones.iter().find(|p| !p.live) {
-        return page.child(new_phone(p, k));
+        return page.child(stage(new_phone(p, k)));
     }
     if v.phones.is_empty() {
         let hint = if v.address.is_empty() {
@@ -160,11 +189,13 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
             format!("It connects by itself. If not, enter {} on the phone.", v.address)
         };
         return page
-            .child(stage().child(disc(s, k, false, &MIC)).child(title(k, "Open voxlan on your phone")).child(quiet(k, hint).align(Align::Center).max_w(280.0)))
-            .child(microphone(v, k));
+            .child(stage(
+                pile().child(disc(s, k, false, &MIC)).child(title(k, "Open voxlan on your phone")).child(quiet(k, hint).align(Align::Center).max_w(280.0)),
+            ))
+            .child(fitted(1, microphone(v, k)));
     }
 
-    let mut middle = stage();
+    let mut middle = pile();
     middle = match &v.camera_url {
         Some(url) => middle.child(picture(s, url, v.fps, k)),
         None => middle.child(disc(s, k, v.phones.iter().any(|p| !p.muted), if v.phones.iter().all(|p| p.muted) { &MIC_OFF } else { &MIC })),
@@ -172,7 +203,7 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
     for p in &v.phones {
         middle = middle.child(live_phone(p, k));
     }
-    let button = Button::new(if v.listening { "Stop listening" } else { "Listen" })
+    let button = Button::new(if v.listening { "Stop test" } else { "Test audio" })
         .control_size(ControlSize::ExtraLarge)
         .on_press(|s: &mut State| s.run(|e| e.toggle_listen()))
         .build(k)
@@ -182,17 +213,21 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
         middle = middle.child(quiet(k, "Wear headphones, or it will echo."));
     }
     for p in &v.phones {
-        middle =
-            middle.children(p.tuning.map(|t| {
-                col().key(format!("tuning-{}", p.session)).w_full().items_center().pt(8.0).child(tuning(Some(p.session), t, v.camera_url.is_some(), k))
-            }));
+        middle = middle.children(p.tuning.map(|t| {
+            col().key(format!("tuning-{}", p.session)).w_full().items_center().pt(8.0).child(tuning(
+                Some(p.session),
+                t,
+                v.camera_url.is_some().then_some(None),
+                k,
+            ))
+        }));
     }
-    page.child(middle).child(microphone(v, k))
+    page.child(stage(middle)).child(fitted(1, microphone(v, k)))
 }
 
 fn new_phone(p: &Phone, k: &Kit) -> El {
     let session = p.session;
-    let c = stage().key(format!("phone-{session}")).child(title(k, p.name.clone())).child(code(k, &p.code));
+    let c = pile().key(format!("phone-{session}")).child(title(k, p.name.clone())).child(code(k, &p.code));
     if p.approved {
         return c.child(quiet(k, "Now press “It matches” on the phone."));
     }
@@ -248,19 +283,20 @@ fn microphone(v: &ReceiveView, k: &Kit) -> El {
     let line = |s: String| quiet(k, s).align(Align::Center);
     let c = col().w_full().items_center().gap(10.0);
     match &v.output {
+        Some(o) if o.cable && v.listening && v.mute_tests => c.child(line("Other apps hear nothing during the test.".into())),
         Some(o) if o.cable => c.child(line(format!("In other apps, pick “{}” as the microphone.", mic_name(&o.name)))),
         _ if v.can_add_mic => {
             let add = Button::new("Add microphone").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.run(|e| e.add_mic())).build(k);
             c.child(line("Other apps can't use the phone as a microphone yet.".into())).child(add.key("add-mic"))
         }
-        Some(o) => c.child(line(format!("Playing on {}. Until you stop listening, other apps can't use it as a microphone.", o.name))),
+        Some(o) => c.child(line(format!("Playing on {}. Until you stop the test, other apps can't use it as a microphone.", o.name))),
         None => c.child(line("Pick where the phone should play in the settings.".into())),
     }
 }
 
 /// How the microphone sounds and the camera looks. The same on both ends, and they keep up with
-/// each other.
-fn tuning(phone: Option<u32>, t: Tuning, filming: bool, k: &Kit) -> El {
+/// each other. `video` leaves the camera out if it's `None`, or has the rate it's stuck at.
+fn tuning(phone: Option<u32>, t: Tuning, video: Option<Option<u32>>, k: &Kit) -> El {
     let name = |s| text(s).font(k.ty.body).color(k.c.text_base);
     let step = |label: &'static str, name: &'static str, by: i8| {
         Button::new(label).on_press(move |s: &mut State| s.run(|e| e.tune(phone, |t| t.boost_db += by))).build(k).label(name).key(name)
@@ -283,7 +319,6 @@ fn tuning(phone: Option<u32>, t: Tuning, filming: bool, k: &Kit) -> El {
         col().w_full().gap(10.0).child(name(label)).child(pick)
     };
     let rule = || el().w_full().h(1.0).fill(k.c.border_weak);
-    let video = filming.then(|| choice("Video quality", &["Low", "Mid", "High"], t.video, |t, i| t.video = i));
     col()
         .key("tuning")
         .w_full()
@@ -293,10 +328,20 @@ fn tuning(phone: Option<u32>, t: Tuning, filming: bool, k: &Kit) -> El {
         .gap(14.0)
         .radius(16.0)
         .border(1.0, k.c.border_weak)
-        .children(video.into_iter().flat_map(|v| [v, rule()]))
         .child(boost)
         .child(rule())
         .child(choice("Noise cancelling", &["Off", "Low", "Mid", "High"], t.denoise, |t, i| t.denoise = i))
+        .children(video.into_iter().flat_map(|slower| {
+            let size = choice("Video quality", &["240", "360", "540", "720", "1080"], t.size, |t, i| t.size = i);
+            let pick = SegmentedControl::new(&["30", "60", "120"], Some(t.rate.into()))
+                .label("Frames per second")
+                .width(Some(150.0))
+                .on_pick(move |s: &mut State, i, _| s.run(|e| e.tune(phone, |t| t.rate = i as u8)))
+                .build(k);
+            let rate = row().w_full().items_center().child(name("Frames per second").grow(1.0)).child(pick);
+            let limit = slower.map(|n| quiet(k, format!("This camera goes up to {n}.")));
+            [rule(), size, rule(), col().w_full().gap(10.0).child(rate).children(limit)]
+        }))
 }
 
 // ---- Settings ----
@@ -331,6 +376,8 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_choose(|s: &mut State, id: &str, _| s.run(|e| e.set_output(Some(id.to_owned()))))
         .build(k, layer);
     let mut page = page.child(line("Play into".into()).child(picker));
+    let mute = Switch::new(v.mute_tests).label("Mute the mic while testing audio").hide_label().on_toggle(|s: &mut State| s.run(|e| e.toggle_mute_tests()));
+    page = page.child(line("Mute the mic while testing audio".into()).child(mute.build(k).key("mute-tests")));
     for p in v.phones.iter().filter(|p| p.live) {
         let session = p.session;
         let bye = Button::new("Disconnect").on_press(move |s: &mut State| s.run(|e| e.drop_phone(session))).build(k);
@@ -357,13 +404,13 @@ fn send(s: &State, v: &SendView, k: &Kit) -> El {
     let page = col().w_full().grow(1.0).min_h(0.0).gap(12.0).children(trouble(k, &v.trouble)).children(trouble(k, &v.status.error));
     match &v.status.phase {
         Phase::Live { name } => page.child(on_air(s, v, name, k)),
-        Phase::Connecting { name } => page.child(stage().child(disc(s, k, false, &MIC)).child(title(k, format!("Connecting to {name}")))),
+        Phase::Connecting { name } => page.child(stage(pile().child(disc(s, k, false, &MIC)).child(title(k, format!("Connecting to {name}"))))),
         Phase::Pairing { name, code: digits, ours } => {
-            let stage = stage().child(title(k, name.clone())).child(code(k, digits));
-            page.child(if *ours {
-                stage.child(quiet(k, format!("Now confirm it on {name}.")))
+            let ask = pile().child(title(k, name.clone())).child(code(k, digits));
+            page.child(stage(if *ours {
+                ask.child(quiet(k, format!("Now confirm it on {name}.")))
             } else {
-                stage.child(quiet(k, "Does the computer show the same code?")).child(
+                ask.child(quiet(k, "Does the computer show the same code?")).child(
                     row()
                         .gap(8.0)
                         .pt(8.0)
@@ -376,26 +423,26 @@ fn send(s: &State, v: &SendView, k: &Kit) -> El {
                                 .build(k),
                         ),
                 )
-            })
+            }))
         }
         Phase::Idle => page
-            .child(
-                stage().child(disc(s, k, false, &MIC_OFF)).child(title(k, "Not connected")).child(
+            .child(stage(
+                pile().child(disc(s, k, false, &MIC_OFF)).child(title(k, "Not connected")).child(
                     Button::new("Connect")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::ExtraLarge)
                         .on_press(|s: &mut State| s.run(|e| e.search()))
                         .build(k),
                 ),
-            )
+            ))
             .child(by_address(s, k)),
         Phase::Searching if v.status.nearby.is_empty() => page
-            .child(
-                stage()
+            .child(stage(
+                pile()
                     .child(disc(s, k, false, &MIC))
                     .child(title(k, "Looking for your computer"))
                     .child(quiet(k, "Open voxlan there too, on the same network.").align(Align::Center).max_w(280.0)),
-            )
+            ))
             .child(by_address(s, k)),
         Phase::Searching => {
             let mut list =
@@ -452,14 +499,14 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
             .on_press(|s: &mut State| s.run(|e| e.disconnect()))
             .build(k),
     );
-    let middle = stage().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(tuning(
+    let middle = pile().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(tuning(
         None,
         v.tuning,
-        v.camera.is_some(),
+        Some(v.slower),
         k,
     ));
-    let middle = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("live").scroll(ScrollSpec::default()).child(middle);
-    col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(middle).child(controls)
+    let middle = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("live").scroll(ScrollSpec::default()).child(stage(middle));
+    col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(middle).child(fitted(1, controls))
 }
 
 fn by_address(s: &State, k: &Kit) -> El {

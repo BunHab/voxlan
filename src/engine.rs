@@ -3,7 +3,7 @@
 
 use crate::audio::capture::Mic;
 use crate::audio::output::{self, Speaker};
-use crate::camera::{Camera, web::Web};
+use crate::camera::{self, Camera, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
 use crate::link::{Notify, Tuning, discovery};
@@ -35,6 +35,8 @@ pub struct SendView {
     pub patience: u32,
     /// `Some(front)` while filming.
     pub camera: Option<bool>,
+    /// What it films at, if that's less than it was asked for.
+    pub slower: Option<u32>,
     pub trouble: Option<String>,
 }
 
@@ -50,6 +52,8 @@ pub struct ReceiveView {
     pub fps: u32,
     /// The phone is playing through the speakers right now.
     pub listening: bool,
+    /// See [`crate::store::Settings::mute_tests`].
+    pub mute_tests: bool,
     /// voxlan's own microphone could be added to this computer, but hasn't been.
     pub can_add_mic: bool,
     pub trouble: Option<String>,
@@ -299,7 +303,12 @@ impl Engine {
         self.inner.bell.ring();
     }
 
-    /// Plays the phone through the speakers as it comes in, on top of where it already goes.
+    pub fn toggle_mute_tests(&self) {
+        self.inner.store.update(|s| s.mute_tests ^= true);
+        self.inner.bell.ring();
+    }
+
+    /// Plays the phone through the speakers as it comes in.
     pub fn toggle_listen(&self) {
         *self.inner.trouble.lock().unwrap() = None;
         match self.view() {
@@ -493,7 +502,7 @@ impl Work {
             }
         }
 
-        let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.video));
+        let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.size, settings.tuning.rate));
         if self.camera.as_ref().map(|c| c.settings) != want {
             self.camera = None;
             match want {
@@ -530,6 +539,10 @@ impl Work {
             tuning: settings.tuning,
             patience: settings.patience,
             camera: self.camera.as_ref().map(|c| c.settings.0),
+            slower: self.camera.as_ref().and_then(|c| {
+                let now = camera::RATE_NOW.load(Relaxed);
+                (now > 0 && now < camera::RATES[c.settings.2 as usize]).then_some(now)
+            }),
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
     }
@@ -594,6 +607,7 @@ impl Work {
         }
         let listening = e.inner.listen.load(Relaxed);
         h.listen(listening);
+        h.hush(listening && settings.mute_tests);
         if !listening {
             self.ear = None;
         } else if devices.is_some() || self.ear.as_ref().is_none_or(Speaker::lost) {
@@ -638,6 +652,7 @@ impl Work {
             camera_url,
             fps: self.frames.map_or(0, |(.., rate)| rate),
             listening: self.ear.is_some() || out_loud,
+            mute_tests: settings.mute_tests,
             can_add_mic: self.can_add_mic(),
             trouble,
         })
@@ -668,7 +683,7 @@ impl Engine {
 fn blank(sends: bool) -> View {
     if sends {
         let status = Status { phase: Phase::Searching, nearby: vec![], error: None };
-        View::Send(SendView { status, muted: false, tuning: Tuning::default(), patience: 30, camera: None, trouble: None })
+        View::Send(SendView { status, muted: false, tuning: Tuning::default(), patience: 30, camera: None, slower: None, trouble: None })
     } else {
         View::Receive(ReceiveView::default())
     }

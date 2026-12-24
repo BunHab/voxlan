@@ -5,6 +5,9 @@ use crate::view;
 use rune::{App, AppSpec, Key, KeyEvent, Live, NativeSurface, TextEdit, Tx};
 use rune_kit::SelectState;
 
+/// The window to begin with. It gets taller when there's more to show, like the camera.
+const SIZE: (f32, f32) = (360.0, 580.0);
+
 pub struct State {
     /// Absent in headless snapshots.
     pub engine: Option<Engine>,
@@ -19,6 +22,10 @@ pub struct State {
     /// The "type an address" field, while it's open.
     pub address: Option<TextEdit>,
     pub bad_address: bool,
+    /// How wide the window is, how tall it was last asked to be, and what that has to fit.
+    pub wide: f32,
+    tall: f32,
+    parts: [f32; 2],
 }
 
 impl State {
@@ -33,6 +40,20 @@ impl State {
             copied: false,
             address: None,
             bad_address: false,
+            wide: SIZE.0,
+            tall: SIZE.1,
+            parts: [0.0; 2],
+        }
+    }
+
+    /// Makes the window as tall as what's in it, unless it's filling the screen anyway.
+    pub fn fit(&mut self, part: usize, tall: f32, tx: &mut Tx) {
+        tx.live_only();
+        self.parts[part] = tall;
+        let tall = view::height(self.parts).max(SIZE.1);
+        if tall != self.tall && !tx.window_maximized() {
+            self.tall = tall;
+            tx.resize_window((self.wide, tall));
         }
     }
 
@@ -77,7 +98,7 @@ pub fn start() {
         min_size: Some((320.0, 440.0)),
         scenes: SCENES,
         fonts: FONTS,
-        ..AppSpec::new("voxlan", (360.0, 620.0), State::new, view::view)
+        ..AppSpec::new("voxlan", SIZE, State::new, view::view)
     })
     .app_id("app.voxlan")
     .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)));
@@ -190,20 +211,35 @@ mod scene {
     use super::*;
     use crate::link::Tuning;
 
-    const TUNING: Tuning = Tuning { boost_db: 6, denoise: 2, video: 1 };
+    const TUNING: Tuning = Tuning { boost_db: 6, denoise: 2, size: 3, rate: 1 };
 
     pub fn waiting() -> View {
         if SENDS_BY_DEFAULT { sending(Phase::Searching) } else { View::Receive(receiving(vec![])) }
     }
 
     pub fn sending(phase: Phase) -> View {
-        View::Send(SendView { status: Status { phase, nearby: vec![], error: None }, muted: false, tuning: TUNING, patience: 30, camera: None, trouble: None })
+        View::Send(SendView {
+            status: Status { phase, nearby: vec![], error: None },
+            muted: false,
+            tuning: TUNING,
+            patience: 30,
+            camera: None,
+            slower: None,
+            trouble: None,
+        })
     }
 
     pub fn receiving(phones: Vec<Phone>) -> ReceiveView {
         let cable = Output { id: "vx".into(), name: "voxlan".into(), cable: true };
         let speakers = Output { id: "spk".into(), name: "MacBook Pro Speakers".into(), cable: false };
-        ReceiveView { address: "192.168.1.20".into(), phones, outputs: vec![speakers, cable.clone()], output: Some(cable), ..Default::default() }
+        ReceiveView {
+            address: "192.168.1.20".into(),
+            mute_tests: true,
+            phones,
+            outputs: vec![speakers, cable.clone()],
+            output: Some(cable),
+            ..Default::default()
+        }
     }
 
     pub fn phone(live: bool) -> Phone {
@@ -236,7 +272,7 @@ const SCENES: &[Scene] = &[
     ("camera", |s| {
         let mut v = scene::receiving(vec![scene::phone(true)]);
         v.camera_url = Some("http://127.0.0.1:47802/camera".into());
-        v.fps = 30;
+        v.fps = 60;
         s.view = View::Receive(v);
         let _ = s.preview.push_bytes(rune::native_surface::synthetic(1280, 720, 3), 1);
     }),
@@ -252,6 +288,12 @@ const SCENES: &[Scene] = &[
     ("phone-live", |s| {
         s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
         s.glow.set(glow(0.6));
+    }),
+    ("phone-camera", |s| {
+        s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
+        if let View::Send(v) = &mut s.view {
+            (v.camera, v.slower, v.tuning.rate) = (Some(true), Some(30), 2);
+        }
     }),
     ("phone-muted", |s| {
         s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
@@ -283,6 +325,7 @@ mod tests {
         SCENES.iter().find(|(n, _)| *n == name).unwrap().1(&mut s);
         let mut rt = Runtime::new(s, view::view, (390.0, 700.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
+        rt.frame(0.1);
         rt
     }
 
@@ -318,6 +361,25 @@ mod tests {
         rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
         rt.frame(0.1);
         assert!(rt.find("listen").is_some() && !rt.state.settings);
+    }
+
+    #[test]
+    fn the_window_makes_room_for_the_camera() {
+        assert_eq!(show("live").state.tall, SIZE.1);
+        assert_eq!(show("listening").state.tall, SIZE.1);
+        assert_eq!(show("pairing").state.tall, SIZE.1);
+        let mut rt = show("camera");
+        let tall = rt.state.tall;
+        assert!(tall > SIZE.1 && tall < 820.0, "{tall}");
+        // Neither the settings nor being that tall already change it.
+        press(&mut rt, "settings");
+        press(&mut rt, "settings");
+        assert_eq!(rt.state.tall, tall);
+        rt.state.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
+        press(&mut rt, "settings");
+        press(&mut rt, "settings");
+        rt.frame(0.2);
+        assert_eq!(rt.state.tall, SIZE.1);
     }
 
     #[test]

@@ -33,12 +33,14 @@ pub struct Settings {
     pub tuning: Tuning,
     /// Seconds a phone stays open without a computer. Zero is forever.
     pub patience: u32,
+    /// Other apps hear nothing while the sound is being tested.
+    pub mute_tests: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let (secret, public) = crate::link::secure::keypair();
-        Settings { secret, public, trusted: vec![], sends: None, output: None, tuning: Tuning::default(), patience: 30 }
+        Settings { secret, public, trusted: vec![], sends: None, output: None, tuning: Tuning::default(), patience: 30, mute_tests: true }
     }
 }
 
