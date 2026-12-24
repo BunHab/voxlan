@@ -20,11 +20,12 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --bin voxlan
+      - run: scripts/small.sh x86_64-pc-windows-msvc cargo build --release --locked --bin voxlan --target x86_64-pc-windows-msvc
+        shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: voxlan-windows
-          path: target/release/voxlan.exe
+          path: target/x86_64-pc-windows-msvc/release/voxlan.exe
 
   mac:
     runs-on: macos-15
@@ -33,7 +34,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo install --locked --git https://github.com/anomalyco/rune --rev $RUNE_REV rune-cli
-      - run: rune bundle --sign-identity - --out-dir out
+      - run: scripts/small.sh aarch64-apple-darwin rune bundle --target aarch64-apple-darwin --sign-identity - --out-dir out
       - run: mv out/*.zip voxlan-mac.zip
       - uses: actions/upload-artifact@v4
         with:
@@ -47,7 +48,16 @@ jobs:
       - run: rustup toolchain install && rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - run: cargo install --locked --git https://github.com/anomalyco/rune --rev $RUNE_REV rune-cli
-      - run: rune android build --release --out-dir out
+      # Android only updates an app in place, keeping its paired devices, when the key is the same.
+      - run: |
+          if [ -n "$KEYSTORE" ]; then
+            base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/voxlan.p12"
+            export RUNE_ANDROID_KEYSTORE="$RUNNER_TEMP/voxlan.p12" RUNE_ANDROID_KEY_ALIAS=voxlan RUNE_ANDROID_STORE_PASS="$KEYSTORE_PASS"
+          fi
+          scripts/small.sh aarch64-linux-android rune android build --release --out-dir out
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
       - run: mv $(find out -name '*.apk' | head -1) voxlan.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -66,7 +76,7 @@ jobs:
       - run: rustup toolchain install && rustup target add aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
       - run: >-
-          bash rune/scripts/ios-app --manifest-path "$PWD/Cargo.toml" --bin voxlan
+          scripts/small.sh aarch64-apple-ios bash rune/scripts/ios-app --manifest-path "$PWD/Cargo.toml" --bin voxlan
           --target device --release --no-sign
           --info-plist ios/Info.plist --icon assets/icon-ios.png
           --out out --ipa-out voxlan-unsigned.ipa

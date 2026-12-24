@@ -53,6 +53,13 @@ impl State {
     }
 }
 
+/// Inter, cut down to European letters. The system's fonts fill in for the rest.
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+];
+
 pub fn start() {
     let app = App::new(AppSpec::<State> {
         setup: Some(|s, wake| {
@@ -68,6 +75,7 @@ pub fn start() {
         poll: Some(poll),
         min_size: Some((320.0, 440.0)),
         scenes: SCENES,
+        fonts: FONTS,
         ..AppSpec::new("voxlan", (360.0, 620.0), State::new, view::view)
     })
     .app_id("app.voxlan")

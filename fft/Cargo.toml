@@ -1,0 +1,10 @@
+[package]
+name = "easyfft"
+version = "0.4.2"
+edition = "2024"
+description = "The bit of easyfft that nnnoiseless calls, without the megabyte of FFT kernels behind the real one"
+license = "MIT"
+publish = false
+
+[dependencies]
+num-complex = { version = "0.4", default-features = false, features = ["std"] }
