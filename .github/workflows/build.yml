@@ -41,6 +41,29 @@ jobs:
           name: voxlan-mac
           path: voxlan-mac.zip
 
+  linux:
+    # The oldest one there is, so it runs on older systems as well.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked --git https://github.com/anomalyco/rune --rev $RUNE_REV rune-cli
+      - run: |
+          curl -fsSLo "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          scripts/small.sh x86_64-unknown-linux-gnu rune bundle --target x86_64-unknown-linux-gnu \
+            --format deb,appimage --icon assets/icon.png --category AudioVideo \
+            --appimagetool "$RUNNER_TEMP/appimagetool" --out-dir out
+          scripts/deb.sh out/*.deb voxlan-linux.deb
+          mv out/*.AppImage voxlan-linux.AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxlan-linux
+          path: voxlan-linux.*
+
   android:
     runs-on: ubuntu-latest
     steps:
@@ -87,7 +110,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, mac, android, ios]
+    needs: [windows, mac, linux, android, ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
