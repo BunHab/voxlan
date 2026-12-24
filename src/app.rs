@@ -2,7 +2,7 @@ use crate::engine::{Engine, Output, Phone, ReceiveView, SENDS_BY_DEFAULT, SendVi
 use crate::link::discovery::Found;
 use crate::link::sender::{Phase, Status};
 use crate::view;
-use rune::{App, AppSpec, Live, NativeSurface, TextEdit, Tx};
+use rune::{App, AppSpec, Key, KeyEvent, Live, NativeSurface, TextEdit, Tx};
 use rune_kit::SelectState;
 
 pub struct State {
@@ -73,6 +73,7 @@ pub fn start() {
             s.engine = Some(e);
         }),
         poll: Some(poll),
+        on_key: Some(on_key),
         min_size: Some((320.0, 440.0)),
         scenes: SCENES,
         fonts: FONTS,
@@ -81,6 +82,20 @@ pub fn start() {
     .app_id("app.voxlan")
     .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)));
     run(app);
+}
+
+/// Android's back gesture arrives as Escape too. Unused, it puts the app away as usual.
+fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
+    if e.key != Key::Escape {
+        return false;
+    }
+    let open = s.settings || s.address.is_some();
+    if s.settings {
+        s.settings = false;
+    } else {
+        s.address = None;
+    }
+    open
 }
 
 fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
@@ -108,6 +123,8 @@ fn run(app: App<State>) {
     if !headless() && !rune::single_instance("app.voxlan") {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let app = app.titlebar(rune::Titlebar::new(view::TITLEBAR));
     let handle = app.handle();
     // Not release_gpu_when_closed: at this Rune revision, updates while the window is closed then
     // trip an assertion and take the app down in debug builds.
@@ -291,6 +308,16 @@ mod tests {
         assert!(rt.find("listen").is_none() && rt.find("options").is_some());
         press(&mut rt, "settings");
         assert!(rt.find("listen").is_some());
+    }
+
+    #[test]
+    fn going_back_leaves_the_settings_first() {
+        let mut rt = show("live");
+        rt.on_key = Some(on_key);
+        press(&mut rt, "settings");
+        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        rt.frame(0.1);
+        assert!(rt.find("listen").is_some() && !rt.state.settings);
     }
 
     #[test]

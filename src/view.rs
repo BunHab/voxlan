@@ -32,6 +32,9 @@ static SETTINGS: Icon = Icon {
 static CLOSE: Icon =
     Icon { name: "close", view: 24.0, body: r#"<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"# };
 
+/// How tall the top of a Mac's window is. Its own buttons end up in the middle of that.
+pub const TITLEBAR: f32 = 52.0;
+
 fn kit(dark: bool) -> Kit {
     let c = Color::srgb;
     Kit::from_palette(if dark {
@@ -56,9 +59,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [top, right, bottom, left] = cx.safe_area();
     let mut layer = vec![];
     let (glyph, name) = if s.settings { (&CLOSE, "Close settings") } else { (&SETTINGS, "Settings") };
+    // On a Mac the window's own buttons sit in the same corner.
+    let lights = cx.titlebar_inset();
     let header = row()
         .w_full()
         .items_center()
+        .window_drag()
         .gap(8.0)
         .child(icon(&MARK, 22.0).color(on_air_color()))
         .child(text("voxlan").font(big(17.0)).color(k.c.text_base))
@@ -72,6 +78,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .build(&k)
                 .key("settings"),
         );
+    let header = if lights > 0.0 { header.h(TITLEBAR).pl((lights - 6.0).max(0.0)) } else { header };
 
     let body = match &s.view {
         _ if s.settings => settings(s, &k, &mut layer),
@@ -82,7 +89,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .pt(18.0 + top)
+        .pt(top + if lights > 0.0 { 0.0 } else { 18.0 })
         .pr(20.0 + right)
         .pb(20.0 + bottom.max(cx.keyboard_inset()))
         .pl(20.0 + left)
@@ -159,27 +166,26 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
 
     let mut middle = stage();
     middle = match &v.camera_url {
-        Some(url) => middle.child(picture(s, url, k)),
+        Some(url) => middle.child(picture(s, url, v.fps, k)),
         None => middle.child(disc(s, k, v.phones.iter().any(|p| !p.muted), if v.phones.iter().all(|p| p.muted) { &MIC_OFF } else { &MIC })),
     };
     for p in &v.phones {
         middle = middle.child(live_phone(p, k));
     }
-    // Without a cable the phone is already playing out loud.
-    if v.output.as_ref().is_none_or(|o| o.cable) {
-        let button = Button::new(if v.listening { "Stop listening" } else { "Listen" })
-            .control_size(ControlSize::ExtraLarge)
-            .on_press(|s: &mut State| s.run(|e| e.toggle_listen()))
-            .build(k)
-            .key("listen");
-        middle = middle.child(button);
-        if v.listening {
-            middle = middle.child(quiet(k, "Wear headphones, or it will echo."));
-        }
+    let button = Button::new(if v.listening { "Stop listening" } else { "Listen" })
+        .control_size(ControlSize::ExtraLarge)
+        .on_press(|s: &mut State| s.run(|e| e.toggle_listen()))
+        .build(k)
+        .key("listen");
+    middle = middle.child(button);
+    if v.listening {
+        middle = middle.child(quiet(k, "Wear headphones, or it will echo."));
     }
     for p in &v.phones {
         middle =
-            middle.children(p.tuning.map(|t| col().key(format!("tuning-{}", p.session)).w_full().items_center().pt(8.0).child(tuning(Some(p.session), t, k))));
+            middle.children(p.tuning.map(|t| {
+                col().key(format!("tuning-{}", p.session)).w_full().items_center().pt(8.0).child(tuning(Some(p.session), t, v.camera_url.is_some(), k))
+            }));
     }
     page.child(middle).child(microphone(v, k))
 }
@@ -210,27 +216,30 @@ fn live_phone(p: &Phone, k: &Kit) -> El {
         Phone { muted: true, .. } => "Muted".to_owned(),
         // Nobody is taking the sound yet, so there's nothing to measure.
         Phone { latency_ms: 0, .. } => "Connected".to_owned(),
-        _ => format!("Live, {} ms behind", p.latency_ms),
+        _ => format!("Live, sound {} ms behind", p.latency_ms),
     };
     col().key(format!("phone-{}", p.session)).items_center().gap(4.0).child(title(k, p.name.clone())).child(text(state).font(tabular(k)).color(k.c.text_muted))
 }
 
-fn picture(s: &State, url: &str, k: &Kit) -> El {
+fn picture(s: &State, url: &str, fps: u32, k: &Kit) -> El {
     let url = url.to_owned();
+    let rate = if fps > 0 { format!("{fps} fps") } else { String::new() };
     col()
         .w_full()
         .items_center()
         .gap(8.0)
         .child(el().key("preview").w_full().h(203.0).radius(14.0).fill(Color::BLACK).clip_rounded(14.0).native_surface(&s.preview, SurfaceFit::Fit))
         .child(
-            Button::new(if s.copied { "Copied. Add it as a Browser source" } else { "Copy link for OBS" })
-                .variant(ButtonVariant::GhostMuted)
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    tx.copy(url.clone());
-                    s.copied = true;
-                })
-                .build(k)
-                .key("obs"),
+            row().w_full().items_center().px(4.0).child(text(rate).font(tabular(k)).color(k.c.text_muted).grow(1.0)).child(
+                Button::new(if s.copied { "Copied. Add it as a Browser source" } else { "Copy link for OBS" })
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        tx.copy(url.clone());
+                        s.copied = true;
+                    })
+                    .build(k)
+                    .key("obs"),
+            ),
         )
 }
 
@@ -244,13 +253,14 @@ fn microphone(v: &ReceiveView, k: &Kit) -> El {
             let add = Button::new("Add microphone").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.run(|e| e.add_mic())).build(k);
             c.child(line("Other apps can't use the phone as a microphone yet.".into())).child(add.key("add-mic"))
         }
-        Some(o) => c.child(line(format!("Playing out loud on {}.", o.name))),
+        Some(o) => c.child(line(format!("Playing on {}. Until you stop listening, other apps can't use it as a microphone.", o.name))),
         None => c.child(line("Pick where the phone should play in the settings.".into())),
     }
 }
 
-/// How the microphone sounds. The same on both ends, and they keep up with each other.
-fn tuning(phone: Option<u32>, t: Tuning, k: &Kit) -> El {
+/// How the microphone sounds and the camera looks. The same on both ends, and they keep up with
+/// each other.
+fn tuning(phone: Option<u32>, t: Tuning, filming: bool, k: &Kit) -> El {
     let name = |s| text(s).font(k.ty.body).color(k.c.text_base);
     let step = |label: &'static str, name: &'static str, by: i8| {
         Button::new(label).on_press(move |s: &mut State| s.run(|e| e.tune(phone, |t| t.boost_db += by))).build(k).label(name).key(name)
@@ -264,11 +274,16 @@ fn tuning(phone: Option<u32>, t: Tuning, k: &Kit) -> El {
         .child(step("−", "Quieter", -3))
         .child(text(now).font(tabular(k)).color(k.c.text_muted).w(56.0).align(Align::Center))
         .child(step("+", "Louder", 3));
-    let noise = SegmentedControl::new(&["Off", "Low", "Mid", "High"], Some(t.denoise.into()))
-        .label("Noise cancelling")
-        .width(None)
-        .on_pick(move |s: &mut State, i, _| s.run(|e| e.tune(phone, |t| t.denoise = i as u8)))
-        .build(k);
+    let choice = |label: &'static str, choices: &[&'static str], now: u8, set: fn(&mut Tuning, u8)| {
+        let pick = SegmentedControl::new(choices, Some(now.into()))
+            .label(label)
+            .width(None)
+            .on_pick(move |s: &mut State, i, _| s.run(|e| e.tune(phone, |t| set(t, i as u8))))
+            .build(k);
+        col().w_full().gap(10.0).child(name(label)).child(pick)
+    };
+    let rule = || el().w_full().h(1.0).fill(k.c.border_weak);
+    let video = filming.then(|| choice("Video quality", &["Low", "Mid", "High"], t.video, |t, i| t.video = i));
     col()
         .key("tuning")
         .w_full()
@@ -278,9 +293,10 @@ fn tuning(phone: Option<u32>, t: Tuning, k: &Kit) -> El {
         .gap(14.0)
         .radius(16.0)
         .border(1.0, k.c.border_weak)
+        .children(video.into_iter().flat_map(|v| [v, rule()]))
         .child(boost)
-        .child(el().w_full().h(1.0).fill(k.c.border_weak))
-        .child(col().w_full().gap(10.0).child(name("Noise cancelling")).child(noise))
+        .child(rule())
+        .child(choice("Noise cancelling", &["Off", "Low", "Mid", "High"], t.denoise, |t, i| t.denoise = i))
 }
 
 // ---- Settings ----
@@ -436,8 +452,12 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
             .on_press(|s: &mut State| s.run(|e| e.disconnect()))
             .build(k),
     );
-    let middle =
-        stage().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(tuning(None, v.tuning, k));
+    let middle = stage().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(tuning(
+        None,
+        v.tuning,
+        v.camera.is_some(),
+        k,
+    ));
     let middle = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("live").scroll(ScrollSpec::default()).child(middle);
     col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(middle).child(controls)
 }
