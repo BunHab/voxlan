@@ -13,6 +13,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
@@ -28,6 +29,9 @@ import java.util.concurrent.Executors
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/** What can change while it films. Same units as `Tuning` in `src/link/mod.rs`. */
+class Look(val zoom: Int, val brightness: Int, val focus: Int, val white: Int, val mirror: Boolean, val torch: Boolean, val colors: FloatArray)
+
 /** Pictures [height] tall from one of the phone's cameras, up to [rate] a second, squeezed to JPEG. */
 class Camera(context: Context, private val front: Boolean, private val height: Int, private val quality: Int, private val rate: Int) {
     private val manager = context.getSystemService(CameraManager::class.java)
@@ -41,6 +45,9 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     private var surface: Surface? = null
     private var speed: Range<Int>? = null
     private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var request: CaptureRequest.Builder? = null
+    private var look: Look? = null
     /** More than 60 a second is a mode of its own, which not every camera has. */
     private var rush = false
     private var frames = 0
@@ -67,6 +74,23 @@ class Camera(context: Context, private val front: Boolean, private val height: I
         }
     }
 
+    fun look(l: Look) {
+        handler.post {
+            look = l
+            shrinker?.show(l)
+            try {
+                if (!closed) roll()
+            } catch (e: Exception) {
+                // It's on its way out, or between two modes. Either way there's another one coming.
+            }
+        }
+    }
+
+    private fun Shrinker.show(l: Look) {
+        mirror = l.mirror
+        colors = l.colors
+    }
+
     @SuppressLint("MissingPermission")
     private fun start() {
         val facing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
@@ -75,6 +99,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
             ?: return fail("This phone has no camera voxlan can use.")
         about = manager.getCameraCharacteristics(id)
         shrinker = Shrinker(width).also {
+            look?.let { l -> it.show(l) }
             it.film.setOnFrameAvailableListener({ grab() }, handler)
             surface = Surface(it.film)
         }
@@ -114,7 +139,61 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     private fun use(size: Size, speed: Range<Int>?) {
         shrinker!!.film.setDefaultBufferSize(size.width, size.height)
         this.speed = speed
-        Phone.filming(speed?.upper ?: 30)
+        val (out, closest) = zooms()
+        val can = listOf(
+            about[CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE]?.let { it.lower < it.upper } == true,
+            !rush && nearest() > 0,
+            !rush && (about[CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES]?.size ?: 0) > 2,
+            about[CameraCharacteristics.FLASH_INFO_AVAILABLE] == true,
+        )
+        Phone.filming(speed?.upper ?: 30, (out * 10).roundToInt(), (closest * 10).roundToInt().coerceAtMost(100), can.foldIndexed(0) { i, all, c -> if (c) all or (1 shl i) else all })
+    }
+
+    /** How far out and in it goes. Below one is the wide lens, and phones switch between them by themselves. */
+    private fun zooms(): Pair<Float, Float> {
+        val whole = if (Build.VERSION.SDK_INT >= 30) about[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE] else null
+        val closest = whole?.upper ?: about[CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM] ?: 1f
+        return (if (rush) 1f else whole?.lower ?: 1f) to closest
+    }
+
+    /** In dioptres, so zero is a lens that doesn't move. */
+    private fun nearest() = about[CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE] ?: 0f
+
+    private fun CaptureRequest.Builder.show(l: Look) {
+        val (out, closest) = zooms()
+        val zoom = (l.zoom / 10f).coerceIn(out, closest)
+        if (Build.VERSION.SDK_INT >= 30) {
+            this[CaptureRequest.CONTROL_ZOOM_RATIO] = zoom
+        } else about[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE]?.let { all ->
+            val (w, h) = (all.width() / zoom).toInt() to (all.height() / zoom).toInt()
+            this[CaptureRequest.SCALER_CROP_REGION] = Rect((all.width() - w) / 2, (all.height() - h) / 2, (all.width() + w) / 2, (all.height() + h) / 2)
+        }
+        val step = about[CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP]?.toFloat() ?: 0f
+        about[CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE]?.takeIf { step > 0 }?.let {
+            this[CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION] = it.clamp((l.brightness / 3f / step).roundToInt())
+        }
+        val whites = about[CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES] ?: intArrayOf()
+        this[CaptureRequest.CONTROL_AWB_MODE] = WHITES[l.white].takeIf { it in whites } ?: CaptureRequest.CONTROL_AWB_MODE_AUTO
+        if (l.focus > 0 && !rush && nearest() > 0) {
+            // Even steps look even close up, and the last one is as far as it goes.
+            this[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_OFF
+            this[CaptureRequest.LENS_FOCUS_DISTANCE] = nearest() * (11 - l.focus) / 10f
+        } else {
+            this[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        }
+        this[CaptureRequest.FLASH_MODE] = if (l.torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+    }
+
+    /** Films, or carries on with whatever changed. */
+    private fun roll() {
+        val session = session ?: return
+        val request = request ?: return
+        look?.let { request.show(it) }
+        if (session is CameraConstrainedHighSpeedCaptureSession) {
+            session.setRepeatingBurst(session.createHighSpeedRequestList(request.build()), null, handler)
+        } else {
+            session.setRepeatingRequest(request.build(), null, handler)
+        }
     }
 
     fun close() {
@@ -164,6 +243,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     /** Back to 60 a second, if it wasn't that already. */
     private fun stumble() {
         val d = device
+        session = null
         if (closed) return
         if (!rush || d == null) return fail("Couldn't start the camera.")
         rush = false
@@ -184,11 +264,9 @@ class Camera(context: Context, private val front: Boolean, private val height: I
                 request[CaptureRequest.EDGE_MODE] = CaptureRequest.EDGE_MODE_FAST
                 speed?.let { request[CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE] = it }
                 since = 0
-                if (session is CameraConstrainedHighSpeedCaptureSession) {
-                    session.setRepeatingBurst(session.createHighSpeedRequestList(request.build()), null, handler)
-                } else {
-                    session.setRepeatingRequest(request.build(), null, handler)
-                }
+                this@Camera.session = session
+                this@Camera.request = request
+                roll()
             } catch (e: Exception) {
                 stumble()
             }
@@ -238,5 +316,13 @@ class Camera(context: Context, private val front: Boolean, private val height: I
 
     private companion object {
         const val SQUEEZERS = 3
+        /** In the same order as WHITES in `src/camera/mod.rs`. */
+        val WHITES = intArrayOf(
+            CaptureRequest.CONTROL_AWB_MODE_AUTO,
+            CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+            CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+            CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
+            CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+        )
     }
 }

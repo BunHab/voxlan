@@ -8,6 +8,25 @@ use rune_kit::SelectState;
 /// The window to begin with. It gets taller when there's more to show, like the camera.
 const SIZE: (f32, f32) = (360.0, 580.0);
 
+/// What the card under the microphone is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Sound,
+    Camera,
+    Look,
+}
+
+impl Tab {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tab::Sound => "Sound",
+            Tab::Camera => "Camera",
+            Tab::Look => "Look",
+        }
+    }
+}
+
 pub struct State {
     /// Absent in headless snapshots.
     pub engine: Option<Engine>,
@@ -16,7 +35,10 @@ pub struct State {
     pub preview: NativeSurface,
     /// The settings are showing instead of everything else.
     pub settings: bool,
+    pub tab: Tab,
     pub outputs: SelectState,
+    /// White balance and effects.
+    pub lists: [SelectState; 2],
     /// The camera's address was just copied.
     pub copied: bool,
     /// The "type an address" field, while it's open.
@@ -36,7 +58,9 @@ impl State {
             glow: Live::new(0.0),
             preview: NativeSurface::new(),
             settings: false,
+            tab: Tab::Sound,
             outputs: SelectState::new(),
+            lists: [SelectState::new(), SelectState::new()],
             copied: false,
             address: None,
             bad_address: false,
@@ -101,7 +125,8 @@ pub fn start() {
         ..AppSpec::new("voxlan", SIZE, State::new, view::view)
     })
     .app_id("app.voxlan")
-    .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)));
+    .on_visibility(|s, visible, _| s.run(|e| e.set_visible(visible)))
+    .on_quit(|s, _| s.run(|e| e.quit()));
     run(app);
 }
 
@@ -123,9 +148,20 @@ fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
     let Some(e) = &s.engine else { return false };
     let now = e.view();
     let changed = now != s.view;
+    // The camera just came on or went off, so that's what people are after.
+    if films(&now) != films(&s.view) {
+        s.tab = if films(&now) { Tab::Camera } else { Tab::Sound };
+    }
     s.view = now;
     s.copied &= matches!(&s.view, View::Receive(v) if v.camera_url.is_some());
     changed
+}
+
+fn films(v: &View) -> bool {
+    match v {
+        View::Send(v) => v.camera.is_some(),
+        View::Receive(v) => v.camera_url.is_some(),
+    }
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -209,9 +245,13 @@ fn tray_pixels() -> Vec<u8> {
 /// Made-up states for looking at the UI without a second device: `cargo run --features snap -- --snap out.png --scene live`.
 mod scene {
     use super::*;
-    use crate::link::Tuning;
+    use crate::link::{Cable, Lens, Tuning};
 
-    const TUNING: Tuning = Tuning { boost_db: 6, denoise: 2, size: 3, rate: 1 };
+    pub const LENS: Lens = Lens { rate: 60, zoom: (7, 70), brightness: true, focus: true, white: true, torch: true };
+
+    fn tuning() -> Tuning {
+        Tuning { boost_db: 6, denoise: 2, ..Default::default() }
+    }
 
     pub fn waiting() -> View {
         if SENDS_BY_DEFAULT { sending(Phase::Searching) } else { View::Receive(receiving(vec![])) }
@@ -221,10 +261,10 @@ mod scene {
         View::Send(SendView {
             status: Status { phase, nearby: vec![], error: None },
             muted: false,
-            tuning: TUNING,
+            tuning: tuning(),
             patience: 30,
             camera: None,
-            slower: None,
+            lens: None,
             trouble: None,
         })
     }
@@ -238,17 +278,39 @@ mod scene {
             phones,
             outputs: vec![speakers, cable.clone()],
             output: Some(cable),
+            webcam: cfg!(not(target_os = "macos")).then_some(true),
+            usb: Cable::Waiting,
             ..Default::default()
         }
     }
 
     pub fn phone(live: bool) -> Phone {
-        Phone { session: 1, name: "Pixel 9".into(), code: "482 193".into(), approved: live, live, muted: false, tuning: Some(TUNING), latency_ms: 25 }
+        Phone {
+            session: 1,
+            name: "Pixel 9".into(),
+            code: "482 193".into(),
+            approved: live,
+            live,
+            muted: false,
+            tuning: Some(tuning()),
+            lens: None,
+            wired: false,
+            latency_ms: 25,
+        }
     }
 
     pub fn desk() -> Found {
         Found { id: [1; 8], name: "Studio PC".into(), addrs: vec![] }
     }
+}
+
+fn camera(s: &mut State, tab: Tab) {
+    let mut v = scene::receiving(vec![Phone { lens: Some(scene::LENS), ..scene::phone(true) }]);
+    v.camera_url = Some("http://127.0.0.1:47802/camera".into());
+    v.fps = 60;
+    s.view = View::Receive(v);
+    s.tab = tab;
+    let _ = s.preview.push_bytes(rune::native_surface::synthetic(1280, 720, 3), 1);
 }
 
 type Scene = (&'static str, fn(&mut State));
@@ -269,13 +331,8 @@ const SCENES: &[Scene] = &[
         s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
         s.settings = true;
     }),
-    ("camera", |s| {
-        let mut v = scene::receiving(vec![scene::phone(true)]);
-        v.camera_url = Some("http://127.0.0.1:47802/camera".into());
-        v.fps = 60;
-        s.view = View::Receive(v);
-        let _ = s.preview.push_bytes(rune::native_surface::synthetic(1280, 720, 3), 1);
-    }),
+    ("camera", |s| camera(s, Tab::Camera)),
+    ("look", |s| camera(s, Tab::Look)),
     ("no-cable", |s| {
         let mut v = scene::receiving(vec![]);
         v.can_add_mic = true;
@@ -292,8 +349,16 @@ const SCENES: &[Scene] = &[
     ("phone-camera", |s| {
         s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
         if let View::Send(v) = &mut s.view {
-            (v.camera, v.slower, v.tuning.rate) = (Some(true), Some(30), 2);
+            (v.camera, v.lens, v.tuning.rate) = (Some(true), Some(crate::link::Lens { rate: 30, ..scene::LENS }), 2);
         }
+        s.tab = Tab::Camera;
+    }),
+    ("phone-look", |s| {
+        s.view = scene::sending(Phase::Live { name: "Studio PC".into() });
+        if let View::Send(v) = &mut s.view {
+            (v.camera, v.lens) = (Some(false), Some(scene::LENS));
+        }
+        s.tab = Tab::Look;
     }),
     ("phone-muted", |s| {
         s.view = scene::sending(Phase::Live { name: "Studio PC".into() });

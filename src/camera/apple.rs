@@ -1,7 +1,8 @@
 //! AVFoundation in, Core Image JPEGs out. Used by macOS and iOS alike.
 
-use super::{Format, OnJpeg, RATE_NOW};
+use super::{Backend, EFFECTS, Format, LENS, Look, OnJpeg};
 use crate::audio::capture::OnError;
+use crate::link::Lens;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -9,13 +10,12 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::*;
 use objc2_core_foundation::CGAffineTransform;
 use objc2_core_graphics::CGColorSpace;
-use objc2_core_image::{CIContext, CIImage};
+use objc2_core_image::{CIContext, CIImage, CIVector};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
-use objc2_foundation::{NSDictionary, NSNumber, NSString};
-use std::any::Any;
+use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -30,6 +30,7 @@ struct Ivars {
     height: u32,
     /// How tall the camera's own pictures are.
     filmed: AtomicU32,
+    look: Mutex<Look>,
 }
 
 define_class!(
@@ -64,14 +65,35 @@ impl Frames {
             if scale < 1.0 {
                 image = image.imageByApplyingTransform(CGAffineTransform { a: scale, b: 0.0, c: 0.0, d: scale, tx: 0.0, ty: 0.0 });
             }
+            let look = *v.look.lock().unwrap();
+            if look.effect != 0 {
+                image = tint(&image, &EFFECTS[look.effect as usize].1);
+            }
+            if look.mirror {
+                let e = image.extent();
+                let tx = e.origin.x * 2.0 + e.size.width;
+                image = image.imageByApplyingTransform(CGAffineTransform { a: -1.0, b: 0.0, c: 0.0, d: 1.0, tx, ty: 0.0 });
+            }
             v.context.JPEGRepresentationOfImage_colorSpace_options(&image, &v.space, &v.options).map(|d| d.to_vec())
         }
     }
 }
 
+unsafe fn tint(image: &CIImage, colors: &[[f32; 3]; 3]) -> Retained<CIImage> {
+    // SAFETY: these are the names and types this filter takes.
+    unsafe {
+        let [r, g, b] = colors.map(|[x, y, z]| CIVector::vectorWithX_Y_Z_W(x.into(), y.into(), z.into(), 0.0));
+        let names = [ns_string!("inputRVector"), ns_string!("inputGVector"), ns_string!("inputBVector")];
+        let params = NSDictionary::from_slices(&names, &[&*r as &AnyObject, &*g, &*b]);
+        image.imageByApplyingFilter_withInputParameters(ns_string!("CIColorMatrix"), &params)
+    }
+}
+
 struct Session {
     session: Retained<AVCaptureSession>,
-    _frames: Retained<Frames>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    device: Retained<AVCaptureDevice>,
+    frames: Retained<Frames>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -86,7 +108,15 @@ impl Drop for Session {
     }
 }
 
-pub fn start(front: bool, want: Format, push: OnJpeg, _fail: OnError) -> Result<Box<dyn Any + Send>, String> {
+impl Backend for Session {
+    fn look(&self, look: Look) {
+        *self.frames.ivars().look.lock().unwrap() = look;
+        #[cfg(target_os = "ios")]
+        lens::set(&self.device, look);
+    }
+}
+
+pub fn start(front: bool, want: Format, look: Look, push: OnJpeg, _fail: OnError) -> Result<Box<dyn Backend>, String> {
     let (tx, granted) = mpsc::channel();
     rune::Camera::request_permission(move |p| {
         let _ = tx.send(p == rune::MediaPermission::Granted);
@@ -98,7 +128,7 @@ pub fn start(front: bool, want: Format, push: OnJpeg, _fail: OnError) -> Result<
     // checked with canAdd before being added, as the API requires.
     unsafe {
         let video = AVMediaTypeVideo.ok_or("no video support")?;
-        let device = pick(front, video).ok_or("No camera found.")?;
+        let device = pick(front, want.rate, video).ok_or("No camera found.")?;
         let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device).map_err(|e| e.localizedDescription().to_string())?;
         let output = AVCaptureVideoDataOutput::new();
         let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
@@ -110,7 +140,8 @@ pub fn start(front: bool, want: Format, push: OnJpeg, _fail: OnError) -> Result<
         let space = CGColorSpace::new_device_rgb().ok_or("no RGB color space")?;
         let quality = NSNumber::new_f64(want.quality as f64 / 100.0);
         let options = NSDictionary::from_slices(&[kCGImageDestinationLossyCompressionQuality], &[&**quality as &AnyObject]);
-        let frames = Frames::alloc().set_ivars(Ivars { push, context: CIContext::context(), space, options, height: want.height, filmed: AtomicU32::new(720) });
+        let ivars = Ivars { push, context: CIContext::context(), space, options, height: want.height, filmed: AtomicU32::new(720), look: Mutex::new(look) };
+        let frames = Frames::alloc().set_ivars(ivars);
         let frames: Retained<Frames> = msg_send![super(frames), init];
         let queue = DispatchQueue::new("app.voxlan.camera", None);
         output.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*frames)), Some(&queue));
@@ -123,11 +154,13 @@ pub fn start(front: bool, want: Format, push: OnJpeg, _fail: OnError) -> Result<
             session.setSessionPreset(AVCaptureSessionPreset1280x720);
         }
         let ok = session.canAddInput(&input) && session.canAddOutput(&output);
+        let mut rate = 30;
         if ok {
             session.addInput(&input);
             session.addOutput(&output);
-            if let Some(height) = choose(&device, want) {
+            if let Some((height, most)) = choose(&device, want) {
                 frames.ivars().filmed.store(height, Relaxed);
+                rate = most as u8;
             }
         }
         session.commitConfiguration();
@@ -136,13 +169,20 @@ pub fn start(front: bool, want: Format, push: OnJpeg, _fail: OnError) -> Result<
         }
         watch_rotation();
         session.startRunning();
-        Ok(Box::new(Session { session, _frames: frames, _queue: queue }))
+        #[cfg(target_os = "ios")]
+        lens::set(&device, look);
+        #[cfg(target_os = "ios")]
+        let can = lens::about(&device);
+        #[cfg(target_os = "macos")]
+        let can = Lens { zoom: (10, 10), ..Default::default() };
+        *LENS.lock().unwrap() = Some(Lens { rate, ..can });
+        Ok(Box::new(Session { session, device, frames, _queue: queue }))
     }
 }
 
 /// Has the camera film at the rate asked for, or as close as it gets, in the smallest size that
-/// doesn't have to be blown up. Returns how tall that is.
-unsafe fn choose(device: &AVCaptureDevice, want: Format) -> Option<u32> {
+/// doesn't have to be blown up. Returns how tall that is and how many a second.
+unsafe fn choose(device: &AVCaptureDevice, want: Format) -> Option<(u32, u32)> {
     // SAFETY: only formats and rates the device lists are set, while holding its lock.
     unsafe {
         let formats = device.formats();
@@ -162,22 +202,91 @@ unsafe fn choose(device: &AVCaptureDevice, want: Format) -> Option<u32> {
         let pause = if most > want.rate { CMTime::new(1, want.rate as i32) } else { fastest.minFrameDuration() };
         device.setActiveVideoMinFrameDuration(pause);
         device.unlockForConfiguration();
-        RATE_NOW.store(most.min(want.rate), Relaxed);
-        Some(height as u32)
+        Some((height as u32, most.min(want.rate)))
     }
 }
 
-unsafe fn pick(front: bool, video: &NSString) -> Option<Retained<AVCaptureDevice>> {
+unsafe fn pick(front: bool, rate: u32, video: &NSString) -> Option<Retained<AVCaptureDevice>> {
     if cfg!(target_os = "ios") {
         let side = if front { AVCaptureDevicePosition::Front } else { AVCaptureDevicePosition::Back };
         // SAFETY: valid constants.
-        let d = unsafe { AVCaptureDevice::defaultDeviceWithDeviceType_mediaType_position(AVCaptureDeviceTypeBuiltInWideAngleCamera, Some(video), side) };
-        if d.is_some() {
-            return d;
+        unsafe {
+            // The first two are several lenses acting as one, which don't go as fast.
+            let kinds = [AVCaptureDeviceTypeBuiltInTripleCamera, AVCaptureDeviceTypeBuiltInDualWideCamera, AVCaptureDeviceTypeBuiltInWideAngleCamera];
+            let kinds = if rate > 60 { &kinds[2..] } else { &kinds[..] };
+            let d = kinds.iter().find_map(|k| AVCaptureDevice::defaultDeviceWithDeviceType_mediaType_position(k, Some(video), side));
+            if d.is_some() {
+                return d;
+            }
         }
     }
     // SAFETY: valid constant.
     unsafe { AVCaptureDevice::defaultDeviceWithMediaType(video) }
+}
+
+/// The parts of a camera only iPhones let an app get at.
+#[cfg(target_os = "ios")]
+mod lens {
+    use super::*;
+    use crate::camera::WHITES;
+    use crate::link::FARTHEST;
+
+    /// What the camera calls the main lens. Ones with a wide lens count from that.
+    unsafe fn main(d: &AVCaptureDevice) -> f64 {
+        // SAFETY: plain getter.
+        unsafe { d.virtualDeviceSwitchOverVideoZoomFactors() }.firstObject().map_or(1.0, |n| n.doubleValue())
+    }
+
+    pub fn about(d: &AVCaptureDevice) -> Lens {
+        // SAFETY: plain getters.
+        unsafe {
+            let tenths = |z: f64| (z / main(d) * 10.0).round().clamp(1.0, 100.0) as u8;
+            Lens {
+                rate: 0,
+                zoom: (tenths(d.minAvailableVideoZoomFactor()), tenths(d.maxAvailableVideoZoomFactor())),
+                brightness: d.minExposureTargetBias() < d.maxExposureTargetBias(),
+                focus: d.isLockingFocusWithCustomLensPositionSupported(),
+                white: d.isLockingWhiteBalanceWithCustomDeviceGainsSupported(),
+                torch: d.hasTorch(),
+            }
+        }
+    }
+
+    pub fn set(d: &AVCaptureDevice, look: Look) {
+        let can = about(d);
+        // SAFETY: only what the device says it can do, within its limits, while holding its lock.
+        unsafe {
+            if d.lockForConfiguration().is_err() {
+                return;
+            }
+            d.setVideoZoomFactor((look.zoom as f64 / 10.0 * main(d)).clamp(d.minAvailableVideoZoomFactor(), d.maxAvailableVideoZoomFactor()));
+            if can.brightness {
+                let bias = (look.brightness as f32 / 3.0).clamp(d.minExposureTargetBias(), d.maxExposureTargetBias());
+                d.setExposureTargetBias_completionHandler(bias, None);
+            }
+            if look.focus > 0 && can.focus {
+                d.setFocusModeLockedWithLensPosition_completionHandler((look.focus - 1) as f32 / (FARTHEST - 1) as f32, None);
+            } else if d.isFocusModeSupported(AVCaptureFocusMode::ContinuousAutoFocus) {
+                d.setFocusMode(AVCaptureFocusMode::ContinuousAutoFocus);
+            }
+            if look.white > 0 && can.white {
+                let light = AVCaptureWhiteBalanceTemperatureAndTintValues { temperature: WHITES[look.white as usize].1 as f32, tint: 0.0 };
+                let (gains, most) = (d.deviceWhiteBalanceGainsForTemperatureAndTintValues(light), d.maxWhiteBalanceGain());
+                let gains = AVCaptureWhiteBalanceGains {
+                    redGain: gains.redGain.clamp(1.0, most),
+                    greenGain: gains.greenGain.clamp(1.0, most),
+                    blueGain: gains.blueGain.clamp(1.0, most),
+                };
+                d.setWhiteBalanceModeLockedWithDeviceWhiteBalanceGains_completionHandler(gains, None);
+            } else if d.isWhiteBalanceModeSupported(AVCaptureWhiteBalanceMode::ContinuousAutoWhiteBalance) {
+                d.setWhiteBalanceMode(AVCaptureWhiteBalanceMode::ContinuousAutoWhiteBalance);
+            }
+            if can.torch {
+                d.setTorchMode(if look.torch { AVCaptureTorchMode::On } else { AVCaptureTorchMode::Off });
+            }
+            d.unlockForConfiguration();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -30,6 +30,7 @@ object Phone {
         private set
     private var wantsCamera: (() -> Camera)? = null
     private var camera: Camera? = null
+    private var look: Look? = null
     /** Milliseconds voxlan stays open from here, unless something happens. Negative is forever. */
     var quitIn = -1L
         private set
@@ -43,8 +44,8 @@ object Phone {
     @JvmStatic external fun streamed(stream: Long): Int
     @JvmStatic external fun closeStream(stream: Long)
     @JvmStatic external fun jpeg(frame: ByteArray)
-    /** How many pictures a second the camera settled on. */
-    @JvmStatic external fun filming(rate: Int)
+    /** What the camera settled on: pictures a second, how far it zooms in tenths, and a bit each for light, focus, white and lamp. */
+    @JvmStatic external fun filming(rate: Int, out: Int, closest: Int, can: Int)
     @JvmStatic external fun failed(camera: Boolean, why: String)
 
     fun open(a: Activity) {
@@ -68,6 +69,10 @@ object Phone {
     @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int, rate: Int) = post {
         wantsCamera = { Camera(app, front, height, quality, rate) }
         if (allowed(CAMERA, ASK_CAMERA)) runCamera()
+    }
+
+    @JvmStatic fun look(zoom: Int, brightness: Int, focus: Int, white: Int, mirror: Boolean, torch: Boolean, colors: FloatArray) = post {
+        look = Look(zoom, brightness, focus, white, mirror, torch, colors).also { camera?.look(it) }
     }
 
     @JvmStatic fun stopCamera() = post {
@@ -142,7 +147,10 @@ object Phone {
     private fun runCamera() {
         val make = wantsCamera ?: return
         camera?.close()
-        camera = make().also { it.open() }
+        camera = make().also { c ->
+            look?.let(c::look)
+            c.open()
+        }
     }
 
     private fun allowed(permission: String, request: Int): Boolean {

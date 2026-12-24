@@ -1,12 +1,13 @@
-use crate::app::State;
+use crate::app::{State, Tab};
 use crate::audio::output::mic_name;
 use crate::camera;
 use crate::engine::{Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
-use crate::link::Tuning;
 use crate::link::sender::Phase;
+use crate::link::{Cable, FARTHEST, Lens, Tuning};
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, Switch, TextInput,
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, SelectState, Slider,
+    Switch, TextInput,
 };
 
 static MARK: Icon = Icon {
@@ -94,8 +95,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let body = match &s.view {
         _ if s.settings => settings(s, &k, &mut layer),
-        View::Send(v) => send(s, v, &k),
-        View::Receive(v) => receive(s, v, &k),
+        View::Send(v) => send(s, v, &k, &mut layer),
+        View::Receive(v) => receive(s, v, &k, &mut layer),
     };
     let page = col()
         .w_full()
@@ -176,7 +177,7 @@ fn disc(s: &State, k: &Kit, live: bool, mic: &'static Icon) -> El {
 
 // ---- Receiving ----
 
-fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
+fn receive(s: &State, v: &ReceiveView, k: &Kit, layer: &mut Vec<El>) -> El {
     let page = col().w_full().grow(1.0).min_h(0.0).gap(12.0).px(2.0).key("receive").scroll(ScrollSpec::default()).children(trouble(k, &v.trouble));
     // One question at a time.
     if let Some(p) = v.phones.iter().find(|p| !p.live) {
@@ -197,7 +198,7 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
 
     let mut middle = pile();
     middle = match &v.camera_url {
-        Some(url) => middle.child(picture(s, url, v.fps, k)),
+        Some(url) => middle.child(picture(s, url, v, k)),
         None => middle.child(disc(s, k, v.phones.iter().any(|p| !p.muted), if v.phones.iter().all(|p| p.muted) { &MIC_OFF } else { &MIC })),
     };
     for p in &v.phones {
@@ -215,10 +216,13 @@ fn receive(s: &State, v: &ReceiveView, k: &Kit) -> El {
     for p in &v.phones {
         middle = middle.children(p.tuning.map(|t| {
             col().key(format!("tuning-{}", p.session)).w_full().items_center().pt(8.0).child(tuning(
+                s,
                 Some(p.session),
                 t,
-                v.camera_url.is_some().then_some(None),
+                v.camera_url.is_some(),
+                p.lens,
                 k,
+                layer,
             ))
         }));
     }
@@ -251,30 +255,37 @@ fn live_phone(p: &Phone, k: &Kit) -> El {
         Phone { muted: true, .. } => "Muted".to_owned(),
         // Nobody is taking the sound yet, so there's nothing to measure.
         Phone { latency_ms: 0, .. } => "Connected".to_owned(),
-        _ => format!("Live, sound {} ms behind", p.latency_ms),
+        _ => format!("Live{}, sound {} ms behind", if p.wired { " over USB" } else { "" }, p.latency_ms),
     };
     col().key(format!("phone-{}", p.session)).items_center().gap(4.0).child(title(k, p.name.clone())).child(text(state).font(tabular(k)).color(k.c.text_muted))
 }
 
-fn picture(s: &State, url: &str, fps: u32, k: &Kit) -> El {
+fn picture(s: &State, url: &str, v: &ReceiveView, k: &Kit) -> El {
     let url = url.to_owned();
-    let rate = if fps > 0 { format!("{fps} fps") } else { String::new() };
+    let rate = if v.fps > 0 { format!("{} fps", v.fps) } else { String::new() };
+    let add = Button::new("Add webcam").on_press(|s: &mut State| s.run(|e| e.toggle_webcam())).build(k).key("add-webcam");
     col()
         .w_full()
         .items_center()
         .gap(8.0)
         .child(el().key("preview").w_full().h(203.0).radius(14.0).fill(Color::BLACK).clip_rounded(14.0).native_surface(&s.preview, SurfaceFit::Fit))
         .child(
-            row().w_full().items_center().px(4.0).child(text(rate).font(tabular(k)).color(k.c.text_muted).grow(1.0)).child(
-                Button::new(if s.copied { "Copied. Add it as a Browser source" } else { "Copy link for OBS" })
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                        tx.copy(url.clone());
-                        s.copied = true;
-                    })
-                    .build(k)
-                    .key("obs"),
-            ),
+            row()
+                .w_full()
+                .items_center()
+                .px(4.0)
+                .child(text(rate).font(tabular(k)).color(k.c.text_muted).grow(1.0))
+                .children((v.webcam == Some(false)).then_some(add))
+                .child(
+                    Button::new(if s.copied { "Copied, for a Browser source" } else { "Copy link for OBS" })
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            tx.copy(url.clone());
+                            s.copied = true;
+                        })
+                        .build(k)
+                        .key("obs"),
+                ),
         )
 }
 
@@ -284,7 +295,10 @@ fn microphone(v: &ReceiveView, k: &Kit) -> El {
     let c = col().w_full().items_center().gap(10.0);
     match &v.output {
         Some(o) if o.cable && v.listening && v.mute_tests => c.child(line("Other apps hear nothing during the test.".into())),
-        Some(o) if o.cable => c.child(line(format!("In other apps, pick “{}” as the microphone.", mic_name(&o.name)))),
+        Some(o) if o.cable => {
+            let what = if v.webcam == Some(true) && v.camera_url.is_some() { "microphone and camera" } else { "microphone" };
+            c.child(line(format!("In other apps, pick “{}” as the {what}.", mic_name(&o.name))))
+        }
         _ if v.can_add_mic => {
             let add = Button::new("Add microphone").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.run(|e| e.add_mic())).build(k);
             c.child(line("Other apps can't use the phone as a microphone yet.".into())).child(add.key("add-mic"))
@@ -295,53 +309,181 @@ fn microphone(v: &ReceiveView, k: &Kit) -> El {
 }
 
 /// How the microphone sounds and the camera looks. The same on both ends, and they keep up with
-/// each other. `video` leaves the camera out if it's `None`, or has the rate it's stuck at.
-fn tuning(phone: Option<u32>, t: Tuning, video: Option<Option<u32>>, k: &Kit) -> El {
-    let name = |s| text(s).font(k.ty.body).color(k.c.text_base);
-    let step = |label: &'static str, name: &'static str, by: i8| {
-        Button::new(label).on_press(move |s: &mut State| s.run(|e| e.tune(phone, |t| t.boost_db += by))).build(k).label(name).key(name)
+/// each other. `lens` is the camera that's filming, if one is.
+fn tuning(s: &State, phone: Option<u32>, t: Tuning, camera: bool, lens: Option<Lens>, k: &Kit, layer: &mut Vec<El>) -> El {
+    let tabs = [Tab::Sound, Tab::Camera, Tab::Look];
+    let shown = &tabs[..if lens.is_some() { 3 } else { 2 }];
+    let tab = match s.tab {
+        _ if !camera => Tab::Sound,
+        Tab::Look if lens.is_none() => Tab::Camera,
+        t => t,
     };
-    let now = if t.boost_db == 0 { "0 dB".into() } else { format!("{:+} dB", t.boost_db) };
-    let boost = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(name("Mic boost").grow(1.0))
-        .child(step("−", "Quieter", -3))
-        .child(text(now).font(tabular(k)).color(k.c.text_muted).w(56.0).align(Align::Center))
-        .child(step("+", "Louder", 3));
-    let choice = |label: &'static str, choices: &[&'static str], now: u8, set: fn(&mut Tuning, u8)| {
-        let pick = SegmentedControl::new(choices, Some(now.into()))
+    let c = Controls { phone, t, k };
+    let rows = match tab {
+        Tab::Sound => c.sound(),
+        Tab::Camera => c.camera(lens),
+        Tab::Look => c.look(lens.unwrap_or_default(), s, layer),
+    };
+    let names: Vec<&str> = shown.iter().map(|t| t.name()).collect();
+    let pick = SegmentedControl::new(&names, tabs.iter().position(|t| *t == tab))
+        .label("What to change")
+        .width(None)
+        .on_pick(move |s: &mut State, i, _| s.tab = tabs[i])
+        .build(k)
+        .key("tabs");
+    let mut card = col().key("tuning").w_full().px(16.0).py(14.0).gap(14.0).radius(16.0).border(1.0, k.c.border_weak);
+    for (i, r) in rows.into_iter().enumerate() {
+        card = card.children((i > 0).then(|| el().w_full().h(1.0).fill(k.c.border_weak))).child(r);
+    }
+    col().w_full().max_w(360.0).gap(10.0).children(camera.then_some(pick)).child(card)
+}
+
+/// Rows that change one thing each, on the phone with that session or on this one.
+struct Controls<'a> {
+    phone: Option<u32>,
+    t: Tuning,
+    k: &'a Kit,
+}
+
+impl Controls<'_> {
+    fn name(&self, s: &str) -> El {
+        text(s.to_owned()).font(self.k.ty.body).color(self.k.c.text_base)
+    }
+
+    fn set(&self, change: impl Fn(&mut Tuning, usize) + Clone + 'static) -> impl Fn(&mut State, usize, &mut rune::Tx) + Clone + 'static {
+        let phone = self.phone;
+        move |s, i, _| s.run(|e| e.tune(phone, |t| change(t, i)))
+    }
+
+    fn choice(&self, label: &'static str, choices: &[&str], now: u8, change: fn(&mut Tuning, u8)) -> El {
+        let pick = SegmentedControl::new(choices, Some(now.into())).label(label).width(None).on_pick(self.set(move |t, i| change(t, i as u8))).build(self.k);
+        col().w_full().gap(10.0).child(self.name(label)).child(pick)
+    }
+
+    /// The same with names that are too long for that.
+    fn list(&self, label: &'static str, names: [&'static str; 5], now: u8, change: fn(&mut Tuning, u8), (s, at): (&State, usize), layer: &mut Vec<El>) -> El {
+        let phone = self.phone;
+        let options: Vec<SelectOption> = names.map(|n| SelectOption::new(n, n)).into();
+        let open: fn(&mut State) -> &mut SelectState = if at == 0 { |s| &mut s.lists[0] } else { |s| &mut s.lists[1] };
+        let pick = Select::options(label, options)
+            .current(names.get(now as usize).copied())
             .label(label)
-            .width(None)
-            .on_pick(move |s: &mut State, i, _| s.run(|e| e.tune(phone, |t| set(t, i as u8))))
+            .open_state(&s.lists[at], open)
+            .on_choose(move |s: &mut State, id: &str, _| {
+                let i = names.iter().position(|n| *n == id).unwrap_or(0);
+                s.run(|e| e.tune(phone, |t| change(t, i as u8)));
+            })
+            .build(self.k, layer);
+        row().w_full().items_center().child(self.name(label).grow(1.0)).child(pick)
+    }
+
+    /// `now` out of a range, with words for it next to the name.
+    fn slider(&self, label: &'static str, words: String, now: f32, range: (f32, f32), change: fn(&mut Tuning, f32)) -> El {
+        let phone = self.phone;
+        let bar = Slider::new(label, now)
+            .range(range.0..=range.1)
+            .step(1.0)
+            .label(label)
+            .hide_label()
+            .value_text(words.clone())
+            .on_change(move |s: &mut State, v, _| s.run(|e| e.tune(phone, |t| change(t, v))));
+        let head = row().w_full().items_center().gap(8.0).child(self.name(label));
+        head.child(text(words).font(tabular(self.k)).color(self.k.c.text_muted).grow(1.0)).child(bar.width(140.0).build(self.k))
+    }
+
+    fn switch(&self, label: &'static str, on: bool, change: fn(&mut Tuning)) -> El {
+        let phone = self.phone;
+        let switch = Switch::new(on).label(label).hide_label().on_toggle(move |s: &mut State| s.run(|e| e.tune(phone, change)));
+        row().items_center().gap(10.0).child(self.name(label)).child(switch.build(self.k))
+    }
+
+    fn sound(&self) -> Vec<El> {
+        let (t, k) = (self.t, self.k);
+        let phone = self.phone;
+        let step = |label: &'static str, name: &'static str, by: i8| {
+            Button::new(label).on_press(move |s: &mut State| s.run(|e| e.tune(phone, |t| t.boost_db += by))).build(k).label(name).key(name)
+        };
+        let now = if t.boost_db == 0 { "0 dB".into() } else { format!("{:+} dB", t.boost_db) };
+        let boost = row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(self.name("Mic boost").grow(1.0))
+            .child(step("−", "Quieter", -3))
+            .child(text(now).font(tabular(k)).color(k.c.text_muted).w(56.0).align(Align::Center))
+            .child(step("+", "Louder", 3));
+        vec![boost, self.choice("Noise cancelling", &["Off", "Low", "Mid", "High"], t.denoise, |t, i| t.denoise = i)]
+    }
+
+    fn camera(&self, lens: Option<Lens>) -> Vec<El> {
+        let (t, k) = (self.t, self.k);
+        let size = self.choice("Video quality", &["240", "360", "540", "720", "1080"], t.size, |t, i| t.size = i);
+        let pick = SegmentedControl::new(&["30", "60", "120"], Some(t.rate.into()))
+            .label("Frames per second")
+            .width(Some(150.0))
+            .on_pick(self.set(|t, i| t.rate = i as u8))
             .build(k);
-        col().w_full().gap(10.0).child(name(label)).child(pick)
-    };
-    let rule = || el().w_full().h(1.0).fill(k.c.border_weak);
-    col()
-        .key("tuning")
-        .w_full()
-        .max_w(360.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(14.0)
-        .radius(16.0)
-        .border(1.0, k.c.border_weak)
-        .child(boost)
-        .child(rule())
-        .child(choice("Noise cancelling", &["Off", "Low", "Mid", "High"], t.denoise, |t, i| t.denoise = i))
-        .children(video.into_iter().flat_map(|slower| {
-            let size = choice("Video quality", &["240", "360", "540", "720", "1080"], t.size, |t, i| t.size = i);
-            let pick = SegmentedControl::new(&["30", "60", "120"], Some(t.rate.into()))
-                .label("Frames per second")
-                .width(Some(150.0))
-                .on_pick(move |s: &mut State, i, _| s.run(|e| e.tune(phone, |t| t.rate = i as u8)))
-                .build(k);
-            let rate = row().w_full().items_center().child(name("Frames per second").grow(1.0)).child(pick);
-            let limit = slower.map(|n| quiet(k, format!("This camera goes up to {n}.")));
-            [rule(), size, rule(), col().w_full().gap(10.0).child(rate).children(limit)]
-        }))
+        let rate = row().w_full().items_center().child(self.name("Frames per second").grow(1.0)).child(pick);
+        let slower = lens.filter(|l| (l.rate as u32) < camera::RATES[t.rate as usize]);
+        let limit = slower.map(|l| quiet(k, format!("This camera goes up to {}.", l.rate)).key("limit"));
+        let mut rows = vec![size, col().w_full().gap(10.0).child(rate).children(limit)];
+        rows.extend(lens.filter(|l| l.zoom.0 < l.zoom.1).map(|l| self.zoom(l.zoom)));
+        rows
+    }
+
+    /// Phones pick the lens that goes with it, so a button for each is just a place to jump to.
+    fn zoom(&self, (out, closest): (u8, u8)) -> El {
+        let phone = self.phone;
+        let now = self.t.zoom.clamp(out, closest);
+        let stops: Vec<u8> =
+            [out.min(10), 10, 20, 50].into_iter().filter(|z| (out..=closest).contains(z)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let names: Vec<String> = stops.iter().map(|z| times(*z).trim_end_matches('×').to_owned()).collect();
+        let at = stops.iter().position(|z| *z == now);
+        let lenses = SegmentedControl::new(&names, at)
+            .label("Lens")
+            .width(Some(46.0 * stops.len() as f32))
+            .on_pick(self.set(move |t, i| t.zoom = stops[i]))
+            .build(self.k);
+        let bar = Slider::new("zoom", now.into())
+            .range(out.into()..=closest.into())
+            .step(1.0)
+            .label("Zoom")
+            .hide_label()
+            .value_text(times(now))
+            .on_change(move |s: &mut State, v, _| s.run(|e| e.tune(phone, |t| t.zoom = v as u8)));
+        let head = row().w_full().items_center().gap(8.0).child(self.name("Zoom"));
+        let head = head.child(text(times(now)).font(tabular(self.k)).color(self.k.c.text_muted).grow(1.0)).child(lenses);
+        col().w_full().gap(10.0).child(head).child(bar.fill().build(self.k))
+    }
+
+    fn look(&self, lens: Lens, s: &State, layer: &mut Vec<El>) -> Vec<El> {
+        let t = self.t;
+        let mut rows = vec![];
+        if lens.brightness {
+            let words = if t.brightness == 0 { String::new() } else { format!("{:+}", t.brightness) };
+            rows.push(self.slider("Brightness", words, t.brightness.into(), (-6.0, 6.0), |t, v| t.brightness = v as i8));
+        }
+        if lens.focus {
+            let words = match t.focus {
+                0 => "Auto".into(),
+                1 => "Closest".into(),
+                FARTHEST => "Far".into(),
+                n => n.to_string(),
+            };
+            rows.push(self.slider("Focus", words, t.focus.into(), (0.0, FARTHEST.into()), |t, v| t.focus = v as u8));
+        }
+        if lens.white {
+            rows.push(self.list("White balance", camera::WHITES.map(|w| w.0), t.white, |t, i| t.white = i, (s, 0), layer));
+        }
+        rows.push(self.list("Effect", camera::EFFECTS.map(|e| e.0), t.effect, |t, i| t.effect = i, (s, 1), layer));
+        let light = lens.torch.then(|| self.switch("Light", t.torch, |t| t.torch ^= true));
+        rows.push(row().w_full().justify_between().child(self.switch("Mirror", t.mirror, |t| t.mirror ^= true)).children(light));
+        rows
+    }
+}
+
+fn times(zoom: u8) -> String {
+    if zoom.is_multiple_of(10) { format!("{}×", zoom / 10) } else { format!("{:.1}×", zoom as f32 / 10.0) }
 }
 
 // ---- Settings ----
@@ -378,12 +520,30 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut page = page.child(line("Play into".into()).child(picker));
     let mute = Switch::new(v.mute_tests).label("Mute the mic while testing audio").hide_label().on_toggle(|s: &mut State| s.run(|e| e.toggle_mute_tests()));
     page = page.child(line("Mute the mic while testing audio".into()).child(mute.build(k).key("mute-tests")));
+    let usb = Switch::new(v.usb != Cable::Off).label("Phones on a USB cable").hide_label().on_toggle(|s: &mut State| s.run(|e| e.toggle_usb()));
+    page = page.child(line("Phones on a USB cable".into()).child(usb.build(k).key("usb"))).children(cable(&v.usb).map(|how| quiet(k, how)));
+    if let Some(on) = v.webcam {
+        let webcam = Switch::new(on).label("Webcam for other apps").hide_label().on_toggle(|s: &mut State| s.run(|e| e.toggle_webcam()));
+        page = page.child(line("Webcam for other apps".into()).child(webcam.build(k).key("webcam")));
+    }
     for p in v.phones.iter().filter(|p| p.live) {
         let session = p.session;
         let bye = Button::new("Disconnect").on_press(move |s: &mut State| s.run(|e| e.drop_phone(session))).build(k);
         page = page.child(line(p.name.clone()).key(format!("bye-{session}")).child(bye));
     }
     page
+}
+
+/// What's left to do before a cable works.
+fn cable(usb: &Cable) -> Option<String> {
+    Some(match usb {
+        Cable::Off => return None,
+        Cable::Fetching => "Getting what that needs from Google…".into(),
+        Cable::Waiting => "Android only. Turn on USB debugging in the phone's developer options, then plug it in.".into(),
+        Cable::Locked => "Allow USB debugging on the phone.".into(),
+        Cable::Ready => "A phone is plugged in.".into(),
+        Cable::Trouble(why) => why.clone(),
+    })
 }
 
 /// How long a phone waits for a computer before it quits.
@@ -400,10 +560,10 @@ fn patience(now: u32, k: &Kit) -> El {
 
 // ---- Sending ----
 
-fn send(s: &State, v: &SendView, k: &Kit) -> El {
+fn send(s: &State, v: &SendView, k: &Kit, layer: &mut Vec<El>) -> El {
     let page = col().w_full().grow(1.0).min_h(0.0).gap(12.0).children(trouble(k, &v.trouble)).children(trouble(k, &v.status.error));
     match &v.status.phase {
-        Phase::Live { name } => page.child(on_air(s, v, name, k)),
+        Phase::Live { name } => page.child(on_air(s, v, name, k, layer)),
         Phase::Connecting { name } => page.child(stage(pile().child(disc(s, k, false, &MIC)).child(title(k, format!("Connecting to {name}"))))),
         Phase::Pairing { name, code: digits, ours } => {
             let ask = pile().child(title(k, name.clone())).child(code(k, digits));
@@ -463,7 +623,7 @@ fn send(s: &State, v: &SendView, k: &Kit) -> El {
     }
 }
 
-fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
+fn on_air(s: &State, v: &SendView, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
     // All of it is the button, so there's no missing it.
     let button = disc(s, k, !v.muted, if v.muted { &MIC_OFF } else { &MIC })
         .key("mute")
@@ -476,7 +636,7 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
     if camera::SUPPORTED {
         let cam = v.camera;
         controls = controls.child(
-            Button::new(if cam.is_some() { "Stop camera" } else { "Camera" })
+            Button::new(if cam.is_some() { "Stop camera" } else { "Start camera" })
                 .control_size(ControlSize::ExtraLarge)
                 .on_press(move |s: &mut State| s.run(|e| e.set_camera(if cam.is_some() { None } else { Some(false) })))
                 .build(k)
@@ -500,10 +660,13 @@ fn on_air(s: &State, v: &SendView, name: &str, k: &Kit) -> El {
             .build(k),
     );
     let middle = pile().gap(20.0).child(button).child(col().items_center().gap(4.0).child(title(k, name)).child(quiet(k, state))).child(tuning(
+        s,
         None,
         v.tuning,
-        Some(v.slower),
+        camera::SUPPORTED,
+        v.lens,
         k,
+        layer,
     ));
     let middle = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("live").scroll(ScrollSpec::default()).child(stage(middle));
     col().w_full().grow(1.0).min_h(0.0).gap(12.0).child(middle).child(fitted(1, controls))

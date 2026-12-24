@@ -6,7 +6,9 @@ use crate::audio::output::{self, Speaker};
 use crate::camera::{self, Camera, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
-use crate::link::{Notify, Tuning, discovery};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use crate::link::usb::Usb;
+use crate::link::{Cable, Lens, Notify, Tuning, discovery};
 use crate::store::{Store, device_name};
 use rune::native_surface::{ByteFrame, Format};
 use rune::{Live, NativeSurface};
@@ -18,6 +20,8 @@ use std::time::{Duration, Instant};
 /// Phones send, computers receive, unless told otherwise.
 pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
 const METER: Duration = Duration::from_millis(50);
+/// The camera waits this long for the computer to come back, say on a cable.
+const RECONNECT: Duration = Duration::from_secs(5);
 
 /// Everything the window shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,8 +39,8 @@ pub struct SendView {
     pub patience: u32,
     /// `Some(front)` while filming.
     pub camera: Option<bool>,
-    /// What it films at, if that's less than it was asked for.
-    pub slower: Option<u32>,
+    /// What that camera can do, once it has said so.
+    pub lens: Option<Lens>,
     pub trouble: Option<String>,
 }
 
@@ -56,6 +60,10 @@ pub struct ReceiveView {
     pub mute_tests: bool,
     /// voxlan's own microphone could be added to this computer, but hasn't been.
     pub can_add_mic: bool,
+    /// Whether other apps can pick voxlan as their webcam. `None` if this system doesn't let it.
+    pub webcam: Option<bool>,
+    /// See [`crate::store::Settings::usb`].
+    pub usb: Cable,
     pub trouble: Option<String>,
 }
 
@@ -69,6 +77,9 @@ pub struct Phone {
     pub muted: bool,
     /// Older phones don't say.
     pub tuning: Option<Tuning>,
+    pub lens: Option<Lens>,
+    /// On a USB cable.
+    pub wired: bool,
     pub latency_ms: u32,
 }
 
@@ -109,6 +120,9 @@ struct Inner {
     listen: AtomicBool,
     /// The list of audio devices is out of date.
     stale: AtomicBool,
+    /// Along with the port it's for.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    usb: Mutex<Option<(u16, Usb)>>,
 }
 
 /// Wakes the engine's thread.
@@ -168,6 +182,8 @@ impl Engine {
                 visible: AtomicBool::new(true),
                 listen: AtomicBool::new(false),
                 stale: AtomicBool::new(false),
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                usb: Mutex::default(),
             }),
             glow: Live::new(glow(0.0)),
             preview: NativeSurface::new(),
@@ -234,7 +250,8 @@ impl Engine {
     pub fn set_camera(&self, camera: Option<bool>) {
         *self.inner.camera.lock().unwrap() = camera;
         *self.inner.trouble.lock().unwrap() = None;
-        self.inner.bell.ring();
+        // These were about what it was pointed at.
+        self.tune(None, |t| (t.zoom, t.focus, t.torch) = (10, 0, false));
     }
 
     pub fn pick(&self, id: [u8; 8]) {
@@ -308,6 +325,11 @@ impl Engine {
         self.inner.bell.ring();
     }
 
+    pub fn toggle_usb(&self) {
+        self.inner.store.update(|s| s.usb ^= true);
+        self.inner.bell.ring();
+    }
+
     /// Plays the phone through the speakers as it comes in.
     pub fn toggle_listen(&self) {
         *self.inner.trouble.lock().unwrap() = None;
@@ -320,7 +342,7 @@ impl Engine {
     }
 
     /// Asks for an administrator, then other apps can pick "voxlan" as their mic.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn add_mic(&self) {
         use crate::audio::driver;
         static BUSY: AtomicBool = AtomicBool::new(false);
@@ -345,8 +367,38 @@ impl Engine {
         });
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub fn add_mic(&self) {}
+
+    /// Lets other apps pick "voxlan" as their webcam, or stops that.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn toggle_webcam(&self) {
+        use crate::camera::webcam;
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Relaxed) {
+            return;
+        }
+        let e = self.clone();
+        std::thread::spawn(move || {
+            *e.inner.trouble.lock().unwrap() = None;
+            let (done, what) = if webcam::added() { (webcam::remove(), "remove") } else { (webcam::add(), "add") };
+            if let Err(why) = done {
+                e.inner.complain()(format!("Couldn't {what} the webcam: {why}."));
+            }
+            BUSY.store(false, Relaxed);
+            e.inner.stale.store(true, Relaxed);
+            e.inner.bell.ring();
+        });
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    pub fn toggle_webcam(&self) {}
+
+    /// Nothing is left running that voxlan started.
+    pub fn quit(&self) {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        drop(self.inner.usb.lock().unwrap().take());
+    }
 
     fn run(self) {
         let mut work = Work::default();
@@ -396,12 +448,7 @@ impl Engine {
 
 impl Inner {
     fn become_role(self: &Arc<Self>, sends: bool) {
-        let me = Arc::downgrade(self);
-        let notify: Notify = Arc::new(move || {
-            if let Some(me) = me.upgrade() {
-                me.bell.ring();
-            }
-        });
+        let notify = self.ringer();
         // The old one goes first: it holds the port the new one may want.
         drop(self.role.lock().unwrap().take());
         match Role::start(sends, &self.store, &notify) {
@@ -414,6 +461,15 @@ impl Inner {
             }
             Err(e) => *self.trouble.lock().unwrap() = Some(e),
         }
+    }
+
+    fn ringer(self: &Arc<Self>) -> Notify {
+        let me = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(me) = me.upgrade() {
+                me.bell.ring();
+            }
+        })
     }
 
     fn complain(self: &Arc<Self>) -> Arc<dyn Fn(String) + Send + Sync> {
@@ -434,10 +490,17 @@ struct Work {
     /// When the mic refused to start, so we don't hammer it.
     mic_failed: Option<Instant>,
     camera: Option<Camera>,
+    /// What the computer was last told about it.
+    lens: Option<Lens>,
     speaker: Option<Speaker>,
     /// For listening in.
     ear: Option<Speaker>,
     previewing: Arc<AtomicBool>,
+    #[cfg(any(windows, target_os = "linux"))]
+    webcamming: Arc<AtomicBool>,
+    webcam: Option<bool>,
+    /// The system's own parts have been looked after once.
+    settled: bool,
     /// When the camera's frames were last counted, how many there had been, and the rate since.
     frames: Option<(Instant, u64, u32)>,
     last_live: Option<Instant>,
@@ -460,9 +523,10 @@ impl Work {
         self.live = matches!(status.phase, Phase::Live { .. });
         if self.live {
             self.last_live = Some(Instant::now());
-        } else {
+        } else if status.phase == Phase::Idle || self.last_live.is_none_or(|t| t.elapsed() > RECONNECT) {
             *e.inner.camera.lock().unwrap() = None;
         }
+        e.quit();
 
         let settings = e.inner.store.get();
         let patience = settings.patience();
@@ -502,12 +566,16 @@ impl Work {
             }
         }
 
+        let look = settings.tuning.into();
         let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.size, settings.tuning.rate));
         if self.camera.as_ref().map(|c| c.settings) != want {
             self.camera = None;
             match want {
-                None => s.camera_off(),
-                Some(settings) => {
+                None => {
+                    self.lens = None;
+                    s.camera_off();
+                }
+                Some(asked) => {
                     s.camera_on();
                     let to = Arc::downgrade(s);
                     let push = Arc::new(move |jpeg: Vec<u8>| {
@@ -523,7 +591,7 @@ impl Work {
                         }
                         complain(why);
                     });
-                    match Camera::start(settings, push, fail.clone()) {
+                    match Camera::start(asked, look, push, fail.clone()) {
                         Ok(c) => self.camera = Some(c),
                         Err(why) => {
                             s.camera_off();
@@ -533,16 +601,22 @@ impl Work {
                 }
             }
         }
+        let mut lens = None;
+        if let Some(c) = &mut self.camera {
+            c.look(look);
+            lens = *camera::LENS.lock().unwrap();
+        }
+        if let Some(l) = lens.filter(|_| lens != self.lens) {
+            self.lens = lens;
+            e.sending(move |s| s.set_lens(l));
+        }
         View::Send(SendView {
             status,
             muted: e.inner.muted.load(Relaxed),
             tuning: settings.tuning,
             patience: settings.patience,
             camera: self.camera.as_ref().map(|c| c.settings.0),
-            slower: self.camera.as_ref().and_then(|c| {
-                let now = camera::RATE_NOW.load(Relaxed);
-                (now > 0 && now < camera::RATES[c.settings.2 as usize]).then_some(now)
-            }),
+            lens,
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
     }
@@ -562,6 +636,8 @@ impl Work {
                 live: s.live(),
                 muted: s.muted(),
                 tuning: s.tuning(),
+                lens: s.lens(),
+                wired: s.wired(),
                 // Rounded so the number (and the window) isn't redrawn every second.
                 latency_ms: (s.latency_ms() / 5.0).round() as u32 * 5,
             })
@@ -569,6 +645,10 @@ impl Work {
         self.live = phones.iter().any(|p| p.live);
 
         let settings = e.inner.store.get();
+        if !std::mem::replace(&mut self.settled, true) {
+            settle(e);
+        }
+        let usb = usb(e, settings.usb.then(|| h.port()));
         // Asking the system is slow-ish. Devices don't come and go that often.
         let rest = if self.live && self.ear.is_none() { 15 } else { 5 };
         let rested = self.outputs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(rest));
@@ -579,6 +659,7 @@ impl Work {
             let all = output::devices();
             self.outputs = all.iter().map(|d| to_output(d.id(), d.name())).collect();
             self.outputs_at = Some(Instant::now());
+            self.webcam = webcam_added();
             self.address = lan_address().map(|a| a.to_string()).unwrap_or_default();
             devices = Some(all);
         }
@@ -634,6 +715,19 @@ impl Work {
         } else if !show {
             self.previewing.store(false, Relaxed);
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.webcam == Some(true) && h.feed().on() && !self.webcamming.swap(true, Relaxed) {
+            let (e, feed, on) = (e.clone(), h.feed(), self.webcamming.clone());
+            std::thread::spawn(move || {
+                if let Err(why) = webcam(&feed) {
+                    e.inner.complain()(format!("Couldn't show the phone's camera to other apps: {why}."));
+                    while feed.on() {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+                on.store(false, Relaxed);
+            });
+        }
         let feed = h.feed();
         let camera_url = feed.on().then(|| e.camera_url()).flatten();
         let (since, before, _) = *self.frames.get_or_insert((Instant::now(), feed.count(), 0));
@@ -654,18 +748,20 @@ impl Work {
             listening: self.ear.is_some() || out_loud,
             mute_tests: settings.mute_tests,
             can_add_mic: self.can_add_mic(),
+            webcam: self.webcam,
+            usb,
             trouble,
         })
     }
 }
 
 impl Work {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn can_add_mic(&self) -> bool {
         !self.outputs.iter().any(|o| crate::audio::driver::is_ours(&o.id, &o.name))
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     fn can_add_mic(&self) -> bool {
         false
     }
@@ -680,10 +776,80 @@ impl Engine {
     }
 }
 
+/// Brings what voxlan added to the system up to date. On Linux that's gone after every login, but
+/// nobody has to be asked.
+fn settle(_e: &Engine) {
+    #[cfg(any(windows, target_os = "linux"))]
+    std::thread::spawn(camera::webcam::refresh);
+    #[cfg(target_os = "linux")]
+    {
+        let e = _e.clone();
+        std::thread::spawn(move || {
+            if let Err(why) = crate::audio::driver::install() {
+                e.inner.complain()(format!("Couldn't add the microphone: {why}."));
+            }
+            e.inner.stale.store(true, Relaxed);
+            e.inner.bell.ring();
+        });
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn webcam_added() -> Option<bool> {
+    Some(camera::webcam::added())
+}
+
+/// macOS only takes one from developers who pay Apple for it.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn webcam_added() -> Option<bool> {
+    None
+}
+
+/// Hands the camera on to other apps, for as long as it's on.
+#[cfg(any(windows, target_os = "linux"))]
+fn webcam(feed: &Feed) -> Result<(), String> {
+    use crate::camera::{webcam::Webcam, yuv};
+    let mut open = None;
+    let (mut seen, mut picture) = (0, vec![]);
+    while feed.on() {
+        let Some((n, jpeg)) = feed.next(seen, Duration::from_millis(500)) else { continue };
+        seen = n;
+        let cam = match &mut open {
+            Some(cam) => cam,
+            None => {
+                let Ok(about) = rune_jpeg::decode_info(&jpeg, Default::default()) else { continue };
+                open.insert(Webcam::open(about.width.max(about.height))?)
+            }
+        };
+        // Unpacking them is work, so only while someone looks.
+        if let Some((width, height)) = cam.wanted()
+            && yuv::paint(&jpeg, width, height, &mut picture).is_some()
+        {
+            cam.show(width, height, &picture)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn usb(e: &Engine, port: Option<u16>) -> Cable {
+    let mut usb = e.inner.usb.lock().unwrap();
+    if usb.as_ref().map(|(p, _)| *p) != port {
+        *usb = None;
+        *usb = port.map(|p| (p, Usb::start(p, e.inner.ringer())));
+    }
+    usb.as_ref().map_or(Cable::Off, |(_, u)| u.state())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn usb(_: &Engine, _: Option<u16>) -> Cable {
+    Cable::Off
+}
+
 fn blank(sends: bool) -> View {
     if sends {
         let status = Status { phase: Phase::Searching, nearby: vec![], error: None };
-        View::Send(SendView { status, muted: false, tuning: Tuning::default(), patience: 30, camera: None, slower: None, trouble: None })
+        View::Send(SendView { status, muted: false, tuning: Tuning::default(), patience: 30, camera: None, lens: None, trouble: None })
     } else {
         View::Receive(ReceiveView::default())
     }

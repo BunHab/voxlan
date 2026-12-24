@@ -22,6 +22,9 @@ class Shrinker(longest: Int) {
     private val seen = FloatArray(16)
     private val turn = FloatArray(16)
     private val both = FloatArray(16)
+    var mirror = false
+    /** How much of each colour goes into each, see EFFECTS in `src/camera/mod.rs`. */
+    var colors = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
 
     init {
         EGL14.eglInitialize(display, null, 0, null, 0)
@@ -76,11 +79,14 @@ class Shrinker(longest: Int) {
         Matrix.setIdentityM(turn, 0)
         Matrix.translateM(turn, 0, 0.5f, 0.5f, 0f)
         // Android hands out the front camera as a mirror.
-        if (front) Matrix.scaleM(turn, 0, -1f, 1f, 1f)
+        if (front != mirror) Matrix.scaleM(turn, 0, -1f, 1f, 1f)
         Matrix.rotateM(turn, 0, (if (front) screen else -screen).toFloat(), 0f, 0f, 1f)
         Matrix.translateM(turn, 0, -0.5f, -0.5f, 0f)
         Matrix.multiplyMM(both, 0, seen, 0, turn, 0)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "turn"), 1, false, both, 0)
+        // By columns there, by rows here. Nobody turns it around in version 2.
+        val columns = FloatArray(9) { colors[it % 3 * 3 + it / 3] }
+        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(program, "colors"), 1, false, columns, 0)
         GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "size"), width.toFloat(), height.toFloat())
         GLES20.glViewport(0, 0, width / 4, height * 3 / 2)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -105,10 +111,11 @@ class Shrinker(longest: Int) {
             precision highp float;
             uniform samplerExternalOES film;
             uniform mat4 turn;
+            uniform mat3 colors;
             uniform vec2 size;
 
             vec3 at(float x, float y) {
-                return texture2D(film, (turn * vec4(x / size.x, 1.0 - y / size.y, 0.0, 1.0)).xy).rgb;
+                return clamp(colors * texture2D(film, (turn * vec4(x / size.x, 1.0 - y / size.y, 0.0, 1.0)).xy).rgb, 0.0, 1.0);
             }
             float light(float x, float y) {
                 return dot(at(x, y), vec3(0.299, 0.587, 0.114));

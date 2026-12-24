@@ -2,12 +2,12 @@
 
 use crate::audio::aaudio;
 use crate::audio::capture::{OnError, OnSamples};
-use crate::camera::{self, Format, OnJpeg};
+use crate::camera::{self, EFFECTS, Format, Look, OnJpeg};
+use crate::link::Lens;
 use crate::store;
 use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,19 +36,34 @@ pub fn stop_camera() {
     let _ = call("stopCamera", "()V", &[]);
 }
 
+/// Also holds for the next time the camera starts.
+pub fn look(l: Look) {
+    let _ = java("look", |env, phone| {
+        let colors = env.new_float_array(9)?;
+        env.set_float_array_region(&colors, 0, EFFECTS[l.effect as usize].1.as_flattened())?;
+        let args = [l.zoom.into(), l.brightness.into(), l.focus.into(), l.white.into()].map(JValue::Int);
+        let [zoom, brightness, focus, white] = args;
+        let args = [zoom, brightness, focus, white, JValue::Bool(l.mirror.into()), JValue::Bool(l.torch.into()), JValue::Object(&colors)];
+        env.call_static_method(phone, "look", "(IIIIZZ[F)V", &args).map(drop)
+    });
+}
+
 /// Quits once nothing has happened for that long. `None` calls it off.
 pub fn quit_in(limit: Option<Duration>) {
     let _ = call("quitIn", "(J)V", &[JValue::Long(limit.map_or(-1, |d| d.as_millis() as i64))]);
 }
 
 fn call(method: &str, sig: &str, args: &[JValue]) -> Result<(), String> {
+    java(method, |env, phone| env.call_static_method(phone, method, sig, args).map(drop))
+}
+
+fn java(what: &str, f: impl FnOnce(&mut JNIEnv, &GlobalRef) -> jni::errors::Result<()>) -> Result<(), String> {
     let (vm, phone) = PHONE.get().ok_or("voxlan is still starting")?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let done = env.call_static_method(phone, method, sig, args);
-    done.map(drop).map_err(|e| {
+    f(&mut env, phone).map_err(|e| {
         let _ = env.exception_describe();
         let _ = env.exception_clear();
-        format!("{method}: {e}")
+        format!("{what}: {e}")
     })
 }
 
@@ -108,8 +123,11 @@ extern "system" fn Java_app_voxlan_Phone_jpeg<'l>(env: JNIEnv<'l>, _: JClass<'l>
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_voxlan_Phone_filming<'l>(_: JNIEnv<'l>, _: JClass<'l>, rate: jint) {
-    camera::RATE_NOW.store(rate.max(0) as u32, Relaxed);
+extern "system" fn Java_app_voxlan_Phone_filming<'l>(_: JNIEnv<'l>, _: JClass<'l>, rate: jint, out: jint, closest: jint, can: jint) {
+    let can = |bit: u8| can >> bit & 1 != 0;
+    let small = |n: jint| n.clamp(1, 255) as u8;
+    let lens = Lens { rate: small(rate), zoom: (small(out), small(closest)), brightness: can(0), focus: can(1), white: can(2), torch: can(3) };
+    *camera::LENS.lock().unwrap() = Some(lens);
 }
 
 #[unsafe(no_mangle)]
