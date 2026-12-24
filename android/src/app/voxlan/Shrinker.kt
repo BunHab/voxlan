@@ -17,6 +17,8 @@ class Shrinker(longest: Int) {
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private val config: EGLConfig
     private val program: Int
+    private val turnLoc: Int
+    private val sizeLoc: Int
     val film: SurfaceTexture
 
     private val seen = FloatArray(16)
@@ -55,6 +57,8 @@ class Shrinker(longest: Int) {
         val corner = GLES20.glGetAttribLocation(program, "corner")
         GLES20.glVertexAttribPointer(corner, 2, GLES20.GL_FLOAT, false, 0, corners)
         GLES20.glEnableVertexAttribArray(corner)
+        turnLoc = GLES20.glGetUniformLocation(program, "turn")
+        sizeLoc = GLES20.glGetUniformLocation(program, "size")
 
         val texture = IntArray(1)
         GLES20.glGenTextures(1, texture, 0)
@@ -75,8 +79,8 @@ class Shrinker(longest: Int) {
         Matrix.rotateM(turn, 0, (if (front) screen else -screen).toFloat(), 0f, 0f, 1f)
         Matrix.translateM(turn, 0, -0.5f, -0.5f, 0f)
         Matrix.multiplyMM(both, 0, seen, 0, turn, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "turn"), 1, false, both, 0)
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "size"), width.toFloat(), height.toFloat())
+        GLES20.glUniformMatrix4fv(turnLoc, 1, false, both, 0)
+        GLES20.glUniform2f(sizeLoc, width.toFloat(), height.toFloat())
         GLES20.glViewport(0, 0, width / 4, height * 3 / 2)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glReadPixels(0, 0, width / 4, height * 3 / 2, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, ByteBuffer.wrap(out))

@@ -1,20 +1,24 @@
-//! The receiving end: accepts phones, mixes their microphones and hands out camera frames.
+//! The receiving end: accepts phones over LAN or future wired transports, mixes their
+//! microphones, and distributes incoming camera frames.
 
 use super::discovery::Beacon;
-use super::secure::{self, Channel, HEADER, Me, Msg};
-use super::{FRAME, Notify, STREAM_PORT, Tuning};
+use super::secure::{self, Capabilities, Channel, HEADER, Me, Msg, ReadEvent, VideoMeta};
+use super::transport::{AcceptedLink, Acceptor, LanAcceptor, LinkProfile};
+use super::{FRAME, Notify, Tuning};
 use crate::audio::jitter::Jitter;
+use crate::camera::codec::{EncodedFrame, VideoCodec};
+pub use crate::camera::feed::Feed;
 use crate::store::Store;
 use std::io;
-use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// More phones than anyone owns, few enough that strangers can't pile up connections.
 const MAX_SOURCES: usize = 8;
-/// A 1080p JPEG is well under this.
-const MAX_JPEG: usize = 4 << 20;
+/// Upper bound for a single video frame (1080p JPEG or H.264 IDR is well under this).
+const MAX_VIDEO: usize = 4 << 20;
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// One connected phone.
@@ -23,6 +27,7 @@ pub struct Source {
     pub key: [u8; 32],
     pub name: String,
     pub code: String,
+    pub profile: LinkProfile,
     channel: Channel,
     jitter: Mutex<Jitter>,
     /// A second copy for listening in, since that's another device with its own clock.
@@ -31,6 +36,7 @@ pub struct Source {
     theirs: AtomicBool,
     muted: AtomicBool,
     tuning: Mutex<Option<Tuning>>,
+    caps: Mutex<Capabilities>,
     peak: AtomicU32,
 }
 
@@ -77,57 +83,17 @@ impl Source {
     pub fn take_peak(&self) -> f32 {
         self.peak.swap(0, Relaxed) as f32 / 32768.0
     }
-}
 
-/// The newest camera frame, as the JPEG it arrived as.
-#[derive(Default)]
-pub struct Feed {
-    state: Mutex<FeedState>,
-    fresh: Condvar,
-}
-
-#[derive(Default)]
-struct FeedState {
-    /// First phone to turn its camera on keeps the feed until it turns it off.
-    owner: Option<u32>,
-    count: u64,
-    jpeg: Option<Arc<Vec<u8>>>,
-}
-
-impl Feed {
-    pub fn on(&self) -> bool {
-        self.state.lock().unwrap().owner.is_some()
-    }
-
-    /// Waits for a frame newer than `seen`.
-    pub fn next(&self, seen: u64, limit: Duration) -> Option<(u64, Arc<Vec<u8>>)> {
-        let s = self.state.lock().unwrap();
-        let (s, _) = self.fresh.wait_timeout_while(s, limit, |s| s.count <= seen || s.jpeg.is_none()).unwrap();
-        (s.count > seen).then(|| s.jpeg.clone().map(|j| (s.count, j))).flatten()
-    }
-
-    /// How many frames there have been.
-    pub fn count(&self) -> u64 {
-        self.state.lock().unwrap().count
-    }
-
-    /// Returns true when this frame started the feed.
-    fn put(&self, from: u32, jpeg: Vec<u8>) -> bool {
-        let mut s = self.state.lock().unwrap();
-        let started = s.owner.is_none();
-        if *s.owner.get_or_insert(from) == from {
-            s.count += 1;
-            s.jpeg = Some(Arc::new(jpeg));
-            self.fresh.notify_all();
+    fn push_pcm(&self, seq: u32, pcm: &[u8], listening: bool) {
+        if pcm.len() != FRAME * 2 {
+            return;
         }
-        started
-    }
-
-    fn end(&self, from: u32) {
-        let mut s = self.state.lock().unwrap();
-        if s.owner == Some(from) {
-            s.owner = None;
-            s.jpeg = None;
+        let frame: [i16; FRAME] = std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]));
+        let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        self.peak.fetch_max(peak as u32, Relaxed);
+        self.jitter.lock().unwrap().push(seq, &frame);
+        if listening {
+            self.ear.lock().unwrap().push(seq, &frame);
         }
     }
 }
@@ -142,18 +108,21 @@ struct Shared {
     hushed: AtomicBool,
     stop: AtomicBool,
     notify: Notify,
+    /// Active connections + handshakes in flight, capped at [`MAX_SOURCES`].
+    busy: Arc<()>,
 }
 
 pub struct Host {
     shared: Arc<Shared>,
     port: u16,
+    wakers: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     _beacon: Option<Beacon>,
 }
 
 impl Host {
     pub fn start(store: Store, name: &str, discoverable: bool, notify: Notify) -> io::Result<Host> {
-        let (tcp, udp) = bind()?;
-        let port = tcp.local_addr()?.port();
+        let (lan, udp) = LanAcceptor::bind()?;
+        let port = lan.port();
         let s = store.get();
         let me = Me { secret: s.secret, public: s.public, name: name.to_owned() };
         let beacon = discoverable.then(|| Beacon::start(&me.public, name, port));
@@ -166,12 +135,25 @@ impl Host {
             hushed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             notify,
+            busy: Arc::new(()),
         });
         let s = shared.clone();
-        std::thread::Builder::new().name("voxlan-accept".into()).spawn(move || accept(&s, &tcp))?;
-        let s = shared.clone();
         std::thread::Builder::new().name("voxlan-audio".into()).spawn(move || receive(&s, &udp))?;
-        Ok(Host { shared, port, _beacon: beacon })
+        let host = Host { shared, port, wakers: Mutex::default(), _beacon: beacon };
+        host.add_acceptor(lan)?;
+        Ok(host)
+    }
+
+    /// Registers an additional transport acceptor (for example a future USB/wired acceptor) so
+    /// connections arriving over that transport share the same pairing, audio, and video pipeline.
+    pub fn add_acceptor<A: Acceptor + Sync>(&self, acceptor: A) -> io::Result<()> {
+        let acceptor = Arc::new(acceptor);
+        let wake_ref = acceptor.clone();
+        self.wakers.lock().unwrap().push(Box::new(move || wake_ref.wake()));
+        let shared = self.shared.clone();
+        let name = format!("voxlan-accept-{:?}", acceptor.kind()).to_lowercase();
+        std::thread::Builder::new().name(name).spawn(move || accept_loop(&shared, &*acceptor))?;
+        Ok(())
     }
 
     pub fn port(&self) -> u16 {
@@ -248,57 +230,52 @@ impl Drop for Host {
         for s in self.sources() {
             s.channel.close();
         }
-        // Both threads sit in a blocking call; poke them so they notice.
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        // Wake all acceptors and the UDP audio thread so they exit promptly.
+        for w in self.wakers.lock().unwrap().iter() {
+            w();
+        }
         if let Ok(u) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
             let _ = u.send_to(&[], (Ipv4Addr::LOCALHOST, self.port));
         }
     }
 }
 
-/// TCP and UDP on the same number, so discovery only has to mention one.
-fn bind() -> io::Result<(TcpListener, UdpSocket)> {
-    let at = |port| {
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
-        let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, tcp.local_addr()?.port()))?;
-        Ok((tcp, udp))
-    };
-    at(STREAM_PORT).or_else(|_: io::Error| at(0)).or_else(|_| at(0))
-}
-
-fn accept(shared: &Arc<Shared>, tcp: &TcpListener) {
-    // Handshakes in flight count too.
-    let busy = Arc::new(());
-    for stream in tcp.incoming() {
-        if shared.stop.load(Relaxed) {
-            return;
-        }
-        let Ok(stream) = stream else {
+fn accept_loop(shared: &Arc<Shared>, acceptor: &dyn Acceptor) {
+    while !shared.stop.load(Relaxed) {
+        let Ok(link) = acceptor.accept() else {
+            if shared.stop.load(Relaxed) {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
-        if Arc::strong_count(&busy) > MAX_SOURCES {
+        if shared.stop.load(Relaxed) {
+            return;
+        }
+        if Arc::strong_count(&shared.busy) > MAX_SOURCES {
             continue;
         }
-        let (shared, busy) = (shared.clone(), busy.clone());
+        let shared = shared.clone();
+        let busy = shared.busy.clone();
         std::thread::spawn(move || {
             let _busy = busy;
-            if let Err(e) = serve(&shared, stream) {
+            if let Err(e) = serve(&shared, link) {
                 eprintln!("voxlan: a device left: {e}");
             }
         });
     }
 }
 
-fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
-    let control = stream.try_clone()?;
-    let hs = secure::handshake(stream, &shared.me, false)?;
+fn serve(shared: &Shared, link: AcceptedLink) -> io::Result<()> {
+    let profile = link.profile;
+    let hs = secure::handshake_boxed(link.stream, &shared.me, false)?;
     let known = shared.store.trusts(&hs.key);
     let source = Arc::new(Source {
         session: hs.session,
         key: hs.key,
         name: hs.name,
         code: hs.code,
+        profile,
         channel: hs.channel,
         jitter: Mutex::default(),
         ear: Mutex::default(),
@@ -306,18 +283,20 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
         theirs: AtomicBool::new(false),
         muted: AtomicBool::new(false),
         tuning: Mutex::default(),
+        caps: Mutex::default(),
         peak: AtomicU32::new(0),
     });
     {
         let mut all = shared.sources.lock().unwrap();
-        // A phone that changed networks comes back before its old connection times out.
+        // A phone that changed networks (or switched between Wi-Fi and wired) comes back before
+        // its old connection times out.
         for old in all.iter().filter(|s| s.key == source.key) {
             old.channel.close();
         }
         all.push(source.clone());
     }
     (shared.notify)();
-    let result = listen(shared, &source, &control, known);
+    let result = listen(shared, &source, known);
     shared.sources.lock().unwrap().retain(|s| !Arc::ptr_eq(s, &source));
     shared.feed.end(source.session);
     source.channel.close();
@@ -325,50 +304,119 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
     result
 }
 
-fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) -> io::Result<()> {
+fn listen(shared: &Shared, source: &Arc<Source>, known: bool) -> io::Result<()> {
     // The sender pings every two seconds, so six of silence means it's gone.
-    control.set_read_timeout(Some(Duration::from_secs(6)))?;
+    source.channel.set_read_timeout(Some(Duration::from_secs(6)))?;
+    // Advertise decode codecs & v2 video capabilities immediately.
+    let _ = source.channel.send(&Msg::Caps(Capabilities::local(crate::camera::DECODE_CODECS, source.profile.kind)));
     if known {
         source.channel.send(&Msg::Accept)?;
     }
     let started = std::time::Instant::now();
     let mut reader = source.channel.reader()?;
-    let mut jpeg = vec![];
+    let mut frame_buf = Vec::with_capacity(64 * 1024);
+    let mut active_meta: Option<VideoMeta> = None;
+
+    let req_source = Arc::downgrade(source);
+    let on_keyframe: crate::camera::feed::OnKeyFrameRequest = Arc::new(move || {
+        if let Some(s) = req_source.upgrade() {
+            let _ = s.channel.send(&Msg::RequestKeyFrame);
+        }
+    });
+
     loop {
-        match reader.read()? {
-            Msg::Accept => source.theirs.store(true, Relaxed),
-            Msg::Muted(m) => {
-                source.muted.store(m, Relaxed);
-                source.jitter.lock().unwrap().muted = m;
-                source.ear.lock().unwrap().muted = m;
-            }
-            Msg::Tuning(t) => *source.tuning.lock().unwrap() = Some(t),
-            Msg::Video(last, part) if source.live() => {
-                if jpeg.len() + part.len() > MAX_JPEG {
-                    return Err(io::Error::other("camera frame too large"));
-                }
-                jpeg.extend(part);
+        let live = source.live();
+        match reader.read_into(&mut frame_buf, MAX_VIDEO, live)? {
+            ReadEvent::LegacyVideo(last) if live => {
+                active_meta = None;
                 if !last {
                     continue;
                 }
+                let next_cap = frame_buf.len().max(64 * 1024);
+                let bytes = std::mem::replace(&mut frame_buf, Vec::with_capacity(next_cap));
                 source.channel.send(&Msg::Seen)?;
-                if !shared.feed.put(source.session, std::mem::take(&mut jpeg)) {
+                if !shared.feed.put_frame(source.session, EncodedFrame::mjpeg(bytes), None) {
                     continue;
                 }
             }
-            Msg::Video(..) => continue,
-            Msg::VideoOff => {
-                jpeg.clear();
-                shared.feed.end(source.session);
-            }
-            Msg::Seen => continue,
-            Msg::Ping => {
-                source.channel.send(&Msg::Ping)?;
-                if !source.live() && started.elapsed() > PAIRING_TIMEOUT {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "nobody confirmed the code"));
+            ReadEvent::VideoStart(meta, last) if live => {
+                active_meta = Some(meta);
+                if !last {
+                    continue;
                 }
-                continue;
+                let next_cap = frame_buf.len().max(32 * 1024);
+                let bytes = std::mem::replace(&mut frame_buf, Vec::with_capacity(next_cap));
+                active_meta = None;
+                source.channel.send(&Msg::VideoAck(meta.seq))?;
+                let frame = EncodedFrame {
+                    codec: meta.codec,
+                    keyframe: meta.keyframe,
+                    pts_us: meta.pts_us,
+                    width: meta.width,
+                    height: meta.height,
+                    data: Arc::new(bytes),
+                };
+                let cb = (meta.codec == VideoCodec::H264).then(|| on_keyframe.clone());
+                if !shared.feed.put_frame(source.session, frame, cb) {
+                    continue;
+                }
             }
+            ReadEvent::VideoCont(last) if live => {
+                if !last {
+                    continue;
+                }
+                let Some(meta) = active_meta.take() else {
+                    frame_buf.clear();
+                    continue;
+                };
+                let next_cap = frame_buf.len().max(32 * 1024);
+                let bytes = std::mem::replace(&mut frame_buf, Vec::with_capacity(next_cap));
+                source.channel.send(&Msg::VideoAck(meta.seq))?;
+                let frame = EncodedFrame {
+                    codec: meta.codec,
+                    keyframe: meta.keyframe,
+                    pts_us: meta.pts_us,
+                    width: meta.width,
+                    height: meta.height,
+                    data: Arc::new(bytes),
+                };
+                let cb = (meta.codec == VideoCodec::H264).then(|| on_keyframe.clone());
+                if !shared.feed.put_frame(source.session, frame, cb) {
+                    continue;
+                }
+            }
+            ReadEvent::LegacyVideo(_) | ReadEvent::VideoStart(..) | ReadEvent::VideoCont(_) => continue,
+            ReadEvent::Msg(msg) => match msg {
+                Msg::Accept => source.theirs.store(true, Relaxed),
+                Msg::Muted(m) => {
+                    source.muted.store(m, Relaxed);
+                    source.jitter.lock().unwrap().muted = m;
+                    source.ear.lock().unwrap().muted = m;
+                }
+                Msg::Tuning(t) => *source.tuning.lock().unwrap() = Some(t),
+                Msg::Caps(c) => {
+                    *source.caps.lock().unwrap() = c;
+                    continue;
+                }
+                Msg::Audio { seq, pcm } if live => {
+                    source.push_pcm(seq, &pcm, shared.listening.load(Relaxed));
+                    continue;
+                }
+                Msg::Audio { .. } => continue,
+                Msg::VideoOff => {
+                    frame_buf.clear();
+                    active_meta = None;
+                    shared.feed.end(source.session);
+                }
+                Msg::Seen | Msg::VideoAck(_) | Msg::RequestKeyFrame | Msg::Video(..) | Msg::VideoStart { .. } | Msg::VideoCont { .. } => continue,
+                Msg::Ping => {
+                    source.channel.send(&Msg::Ping)?;
+                    if !source.live() && started.elapsed() > PAIRING_TIMEOUT {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "nobody confirmed the code"));
+                    }
+                    continue;
+                }
+            },
         }
         (shared.notify)();
     }
@@ -405,13 +453,7 @@ fn receive(shared: &Shared, udp: &UdpSocket) {
         if source.channel.open(seq, sealed, &mut pcm) != Some(FRAME * 2) {
             continue;
         }
-        let frame: [i16; FRAME] = std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]));
-        let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        source.peak.fetch_max(peak as u32, Relaxed);
-        source.jitter.lock().unwrap().push(seq, &frame);
-        if shared.listening.load(Relaxed) {
-            source.ear.lock().unwrap().push(seq, &frame);
-        }
+        source.push_pcm(seq, &pcm[..FRAME * 2], shared.listening.load(Relaxed));
     }
 }
 

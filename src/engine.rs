@@ -3,7 +3,9 @@
 
 use crate::audio::capture::Mic;
 use crate::audio::output::{self, Speaker};
-use crate::camera::{self, Camera, web::Web};
+use crate::camera::codec::EncodedFrame;
+use crate::camera::decode::{DecodedFrame, PixelFormat, VideoDecoder};
+use crate::camera::{self, Camera, CameraSettings, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
 use crate::link::{Notify, Tuning, discovery};
@@ -90,6 +92,7 @@ impl Role {
             return Ok(Role::Send(Arc::new(Sender::start(store.clone(), &device_name(), true, notify.clone()))));
         }
         let host = Host::start(store.clone(), &device_name(), true, notify.clone()).map_err(|e| format!("Couldn't open a port: {e}"))?;
+        host.feed().set_on_decoded_watch(notify.clone());
         let web = Web::start(host.feed()).ok().map(Arc::new);
         Ok(Role::Receive(Arc::new(host), web))
     }
@@ -502,17 +505,23 @@ impl Work {
             }
         }
 
-        let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.size, settings.tuning.rate));
+        let want = e.inner.camera.lock().unwrap().map(|front| CameraSettings {
+            front,
+            size: settings.tuning.size,
+            rate: settings.tuning.rate,
+            codec: s.preferred_codec(),
+        });
         if self.camera.as_ref().map(|c| c.settings) != want {
+            s.set_camera_control(None);
             self.camera = None;
             match want {
                 None => s.camera_off(),
                 Some(settings) => {
                     s.camera_on();
                     let to = Arc::downgrade(s);
-                    let push = Arc::new(move |jpeg: Vec<u8>| {
+                    let push = Arc::new(move |frame: EncodedFrame| {
                         if let Some(s) = to.upgrade() {
-                            s.push_jpeg(jpeg);
+                            s.push_video(frame);
                         }
                     });
                     let complain = e.inner.complain();
@@ -523,8 +532,11 @@ impl Work {
                         }
                         complain(why);
                     });
-                    match Camera::start(settings, push, fail.clone()) {
-                        Ok(c) => self.camera = Some(c),
+                    match Camera::start(settings, s.link_profile(), push, fail.clone()) {
+                        Ok(c) => {
+                            s.set_camera_control(Some(c.control()));
+                            self.camera = Some(c);
+                        }
                         Err(why) => {
                             s.camera_off();
                             fail(why);
@@ -538,10 +550,10 @@ impl Work {
             muted: e.inner.muted.load(Relaxed),
             tuning: settings.tuning,
             patience: settings.patience,
-            camera: self.camera.as_ref().map(|c| c.settings.0),
+            camera: self.camera.as_ref().map(|c| c.settings.front),
             slower: self.camera.as_ref().and_then(|c| {
                 let now = camera::RATE_NOW.load(Relaxed);
-                (now > 0 && now < camera::RATES[c.settings.2 as usize]).then_some(now)
+                (now > 0 && now < camera::RATES[c.settings.rate as usize]).then_some(now)
             }),
             trouble: e.inner.trouble.lock().unwrap().clone(),
         })
@@ -627,7 +639,7 @@ impl Work {
         }
 
         let feed = h.feed();
-        let show = feed.on() && e.inner.visible.load(Relaxed);
+        let show = feed.on() && (e.inner.visible.load(Relaxed) || feed.wants_decoded());
         if show && !self.previewing.swap(true, Relaxed) {
             let (e, on) = (e.clone(), self.previewing.clone());
             std::thread::spawn(move || preview(&e, &feed, &on));
@@ -694,24 +706,34 @@ fn to_output(id: &str, name: &str) -> Output {
 }
 
 fn preview(e: &Engine, feed: &Feed, on: &AtomicBool) {
+    let mut decoder = VideoDecoder::default();
     let mut seen = 0;
     let mut id = 0;
+    feed.request_keyframe();
     while on.load(Relaxed) && feed.on() {
-        let Some((n, jpeg)) = feed.next(seen, Duration::from_millis(500)) else { continue };
+        let Some((n, encoded)) = feed.next_frame(seen, Duration::from_millis(500)) else { continue };
         seen = n;
-        id += 1;
-        if let Some(f) = decode(&jpeg) {
-            let _ = e.preview.push_bytes(f, id);
+        let Some(decoded) = decoder.decode(&encoded) else { continue };
+        if feed.wants_decoded() {
+            let shared = Arc::new(decoded.clone());
+            feed.put_decoded(shared);
+        }
+        if e.inner.visible.load(Relaxed) {
+            id += 1;
+            let _ = e.preview.push_bytes(to_byte_frame(decoded), id);
         }
     }
     e.preview.clear();
     on.store(false, Relaxed);
 }
 
-fn decode(jpeg: &[u8]) -> Option<ByteFrame> {
-    let limits = rune_jpeg::DecodeLimits { max_width: 4096, max_height: 4096, ..Default::default() };
-    let d = rune_jpeg::decode_rgba8(jpeg, limits).ok()?;
-    Some(ByteFrame { width: d.info.width, height: d.info.height, format: Format::Rgbx, color: Default::default(), planes: [d.pixels, vec![]] })
+fn to_byte_frame(d: DecodedFrame) -> ByteFrame {
+    let format = match d.format {
+        PixelFormat::Rgbx => Format::Rgbx,
+        PixelFormat::Nv12Full => Format::Nv12Full,
+        PixelFormat::Nv12Video => Format::Nv12Video,
+    };
+    ByteFrame { width: d.width, height: d.height, format, color: Default::default(), planes: d.planes }
 }
 
 /// The rings start out hidden behind the button.
