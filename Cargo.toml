@@ -59,6 +59,9 @@ libc = "0.2"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["cpu-boot", "dbus", "wayland-csd-frame", "x11"] }
+
 # For machines without a usable graphics card.
 [target.'cfg(windows)'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["cpu-boot"] }
@@ -69,7 +72,9 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Security",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
@@ -79,6 +84,8 @@ windows-core = "0.62"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+# Finds the C++ compiler that Rust links with.
+cc = "1"
 
 # nnnoiseless brings a large general FFT library for one transform of one size.
 [patch.crates-io]
