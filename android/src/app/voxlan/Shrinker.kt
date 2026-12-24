@@ -52,8 +52,13 @@ class Shrinker(longest: Int) {
         GLES20.glUseProgram(program)
         val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
         corners.position(0)
+        // A copy on the chip. Pointed at the one here, it draws nothing anymore once that's collected.
+        val buffer = IntArray(1)
+        GLES20.glGenBuffers(1, buffer, 0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, buffer[0])
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 32, corners, GLES20.GL_STATIC_DRAW)
         val corner = GLES20.glGetAttribLocation(program, "corner")
-        GLES20.glVertexAttribPointer(corner, 2, GLES20.GL_FLOAT, false, 0, corners)
+        GLES20.glVertexAttribPointer(corner, 2, GLES20.GL_FLOAT, false, 0, 0)
         GLES20.glEnableVertexAttribArray(corner)
 
         val texture = IntArray(1)
