@@ -1,10 +1,14 @@
 //! A sender and a receiver on one machine, over real sockets.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use voxlan::camera::CameraControl;
+use voxlan::camera::codec::{EncodedFrame, VideoCodec};
 use voxlan::link::host::Host;
 use voxlan::link::sender::{Phase, Sender};
+use voxlan::link::transport::{AcceptedLink, Acceptor, ConnectedLink, Connector, Endpoint, LinkProfile, TransportKind};
 use voxlan::link::{FRAME, FRAME_MS, Notify, RATE};
 use voxlan::store::Store;
 
@@ -199,4 +203,100 @@ fn mute_and_camera_state_get_across() {
     wait("camera off", || !h.feed().on());
     std::thread::sleep(Duration::from_millis(200));
     assert!(!h.feed().on());
+}
+
+#[test]
+fn h264_codec_negotiation_streaming_and_keyframe_requests() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+
+    #[cfg(target_os = "macos")]
+    wait("h264 negotiated", || s.preferred_codec() == VideoCodec::H264);
+
+    struct TestControl(Arc<AtomicU32>);
+    impl CameraControl for TestControl {
+        fn request_keyframe(&self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let kf_reqs = Arc::new(AtomicU32::new(0));
+    s.set_camera_control(Some(Arc::new(TestControl(kf_reqs.clone()))));
+    s.camera_on();
+
+    let idr = vec![0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 1, 2, 3];
+    let p1 = vec![0, 0, 0, 1, 0x41, 4, 5, 6];
+    let p2 = vec![0, 0, 0, 1, 0x41, 7, 8, 9];
+    s.push_video(EncodedFrame::h264(idr.clone(), true, 10_000, 1920, 1080));
+    s.push_video(EncodedFrame::h264(p1.clone(), false, 26_666, 1920, 1080));
+    s.push_video(EncodedFrame::h264(p2.clone(), false, 43_333, 1920, 1080));
+
+    let feed = h.feed();
+    let (n, f0) = feed.next_frame(0, Duration::from_secs(3)).expect("idr");
+    assert_eq!((f0.codec, f0.keyframe, f0.width, f0.height, f0.pts_us), (VideoCodec::H264, true, 1920, 1080, 10_000));
+    assert_eq!(&*f0.data, &idr);
+    let (n, f1) = feed.next_frame(n, Duration::from_secs(3)).expect("p1");
+    assert_eq!((f1.keyframe, f1.pts_us, &*f1.data), (false, 26_666, &p1));
+    let (_, f2) = feed.next_frame(n, Duration::from_secs(3)).expect("p2");
+    assert_eq!((f2.keyframe, f2.pts_us, &*f2.data), (false, 43_333, &p2));
+
+    // Receiver requesting a keyframe reaches the sender's camera control.
+    feed.request_keyframe();
+    wait("keyframe request", || kf_reqs.load(Relaxed) >= 1);
+}
+
+#[test]
+fn modular_wired_stream_only_transport_carries_audio_and_video() {
+    struct MockWiredAcceptor {
+        listener: TcpListener,
+        port: u16,
+    }
+    impl Acceptor for MockWiredAcceptor {
+        fn accept(&self) -> std::io::Result<AcceptedLink> {
+            let (s, _) = self.listener.accept()?;
+            let _ = s.set_nodelay(true);
+            Ok(AcceptedLink { stream: Box::new(s), profile: LinkProfile::for_kind(TransportKind::Wired) })
+        }
+        fn kind(&self) -> TransportKind {
+            TransportKind::Wired
+        }
+        fn wake(&self) {
+            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        }
+    }
+
+    struct MockWiredConnector;
+    impl Connector for MockWiredConnector {
+        fn connect(&self, endpoint: &Endpoint) -> std::io::Result<ConnectedLink> {
+            let Endpoint::Lan(addrs) = endpoint;
+            let s = TcpStream::connect(addrs[0])?;
+            let _ = s.set_nodelay(true);
+            // Stream-only wired link: no UDP datagrams at all.
+            Ok(ConnectedLink { stream: Box::new(s), datagrams: None, profile: LinkProfile::for_kind(TransportKind::Wired) })
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let wired_addr = listener.local_addr().unwrap();
+    let h = Host::start(Store::in_memory(), "desk", false, quiet()).unwrap();
+    h.add_acceptor(MockWiredAcceptor { listener, port: wired_addr.port() }).unwrap();
+
+    let s = Sender::start_with_connector(Store::in_memory(), "usb-phone", false, Arc::new(MockWiredConnector), quiet());
+    s.connect(wired_addr);
+    pair(&h, &s);
+
+    assert_eq!(s.link_profile().kind, TransportKind::Wired);
+    assert_eq!(h.sources()[0].profile.kind, TransportKind::Wired);
+
+    // Audio travels cleanly over the encrypted stream without UDP.
+    let heard = talk(&h, &s, 800);
+    assert!(rms(&heard[RATE as usize / 2..]) > 0.3, "expected audio over wired stream");
+
+    // H.264 video travels cleanly over the same wired stream.
+    s.camera_on();
+    let idr = vec![0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 42];
+    s.push_video(EncodedFrame::h264(idr.clone(), true, 5000, 1280, 720));
+    let (_, got) = h.feed().next_frame(0, Duration::from_secs(3)).expect("wired frame");
+    assert_eq!((got.codec, got.keyframe, &*got.data), (VideoCodec::H264, true, &idr));
 }

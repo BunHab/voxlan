@@ -2,10 +2,7 @@ package app.voxlan
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.ImageFormat
-import android.graphics.Rect
 import android.graphics.SurfaceTexture
-import android.graphics.YuvImage
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
@@ -21,15 +18,22 @@ import android.util.Range
 import android.util.Size
 import android.view.Display
 import android.view.Surface
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Pictures [height] tall from one of the phone's cameras, up to [rate] a second, squeezed to JPEG. */
-class Camera(context: Context, private val front: Boolean, private val height: Int, private val quality: Int, private val rate: Int) {
+/**
+ * Captures frames [height] tall from one of the phone's cameras, up to [rate] a second, and feeds
+ * a modular [VideoEncoder] (hardware zero-copy H.264 by default, or MJPEG fallback).
+ */
+class Camera(
+    context: Context,
+    private val front: Boolean,
+    private val height: Int,
+    private val quality: Int,
+    private val rate: Int,
+    private val codec: Int,
+    private val bitrateBps: Int,
+) {
     private val manager = context.getSystemService(CameraManager::class.java)
     private val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
     private val thread = HandlerThread("voxlan-camera", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -37,7 +41,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     private val width = (height * 16 / 9 + 2) / 4 * 4
 
     private lateinit var about: CameraCharacteristics
-    private var shrinker: Shrinker? = null
+    @Volatile private var encoder: VideoEncoder? = null
     private var surface: Surface? = null
     private var speed: Range<Int>? = null
     private var device: CameraDevice? = null
@@ -46,16 +50,6 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     private var frames = 0
     private var since = 0L
     @Volatile private var closed = false
-
-    private class Slot(size: Int) {
-        val picture = ByteArray(size)
-        val jpeg = ByteArrayOutputStream(128 * 1024)
-    }
-
-    // Squeezing takes the longest, so a few go at once. They still leave in order.
-    private val idle = ArrayBlockingQueue<Slot>(SQUEEZERS + 1).apply { repeat(SQUEEZERS + 1) { add(Slot(width * height * 3 / 2)) } }
-    private val squeezers = Executors.newFixedThreadPool(SQUEEZERS)
-    private val mail = Executors.newSingleThreadExecutor()
 
     fun open() {
         handler.post {
@@ -67,6 +61,14 @@ class Camera(context: Context, private val front: Boolean, private val height: I
         }
     }
 
+    fun requestKeyFrame() {
+        encoder?.requestKeyFrame()
+    }
+
+    fun setBitrate(bps: Int) {
+        encoder?.setBitrate(bps)
+    }
+
     @SuppressLint("MissingPermission")
     private fun start() {
         val facing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
@@ -74,13 +76,24 @@ class Camera(context: Context, private val front: Boolean, private val height: I
             ?: manager.cameraIdList.firstOrNull()
             ?: return fail("This phone has no camera voxlan can use.")
         about = manager.getCameraCharacteristics(id)
-        shrinker = Shrinker(width).also {
-            it.film.setOnFrameAvailableListener({ grab() }, handler)
-            surface = Surface(it.film)
-        }
+        val enc = createEncoder()
+        encoder = enc
+        enc.film.setOnFrameAvailableListener({ grab() }, handler)
+        surface = Surface(enc.film)
         rush = rate > 60 && hurry()
         if (!rush) walk()
         manager.openCamera(id, opened, handler)
+    }
+
+    private fun createEncoder(): VideoEncoder {
+        if (codec == VideoEncoder.CODEC_H264) {
+            try {
+                return H264Encoder(rate, bitrateBps)
+            } catch (_: Exception) {
+                // Fall back cleanly if the device's GL/MediaCodec H.264 setup fails.
+            }
+        }
+        return MjpegEncoder(width, height, quality)
     }
 
     /** Sets up for more than 60 a second, if the camera can. */
@@ -112,7 +125,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     }
 
     private fun use(size: Size, speed: Range<Int>?) {
-        shrinker!!.film.setDefaultBufferSize(size.width, size.height)
+        encoder!!.film.setDefaultBufferSize(size.width, size.height)
         this.speed = speed
         Phone.filming(speed?.upper ?: 30)
     }
@@ -122,9 +135,8 @@ class Camera(context: Context, private val front: Boolean, private val height: I
         handler.post {
             device?.close()
             surface?.release()
-            shrinker?.close()
-            squeezers.shutdown()
-            mail.shutdown()
+            encoder?.close()
+            encoder = null
             thread.quitSafely()
         }
     }
@@ -198,27 +210,20 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     }
 
     private fun grab() {
-        val shrinker = shrinker ?: return
+        val enc = encoder ?: return
         if (closed) return
-        shrinker.film.updateTexImage()
+        enc.film.updateTexImage()
         if (rush && !keepsUp()) return stumble()
-        // All of them still busy: better to skip one than to fall behind.
-        val slot = idle.poll() ?: return
         val screen = display.rotation * 90
         // Phones film upright when their screen is, tablets may not.
         val sideways = (about[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90) % 180 == 0
         val (w, h) = if ((screen % 180 == 0) != sideways) height to width else width to height
-        shrinker.shrink(w, h, screen, front, slot.picture)
-        val job = squeezers.submit(Callable {
-            try {
-                slot.jpeg.reset()
-                YuvImage(slot.picture, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), quality, slot.jpeg)
-                slot.jpeg.toByteArray()
-            } finally {
-                idle.add(slot)
-            }
-        })
-        mail.execute { Phone.jpeg(job.get()) }
+        val ts = enc.film.timestamp.takeIf { it > 0 } ?: SystemClock.elapsedRealtimeNanos()
+        try {
+            enc.onFrame(w, h, screen, front, ts)
+        } catch (_: Exception) {
+            fail("Couldn't encode camera video.")
+        }
     }
 
     /** Some phones promise 120 a second, then hand over fewer than they would have at 60. */
@@ -234,9 +239,5 @@ class Camera(context: Context, private val front: Boolean, private val height: I
         since = now
         frames = 0
         return fine
-    }
-
-    private companion object {
-        const val SQUEEZERS = 3
     }
 }

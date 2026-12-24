@@ -29,7 +29,7 @@ object Phone {
     var wantsMic = false
         private set
     private var wantsCamera: (() -> Camera)? = null
-    private var camera: Camera? = null
+    @Volatile private var camera: Camera? = null
     /** Milliseconds voxlan stays open from here, unless something happens. Negative is forever. */
     var quitIn = -1L
         private set
@@ -42,7 +42,7 @@ object Phone {
     /** Counts up while sound comes in. Negative once the stream is dead. */
     @JvmStatic external fun streamed(stream: Long): Int
     @JvmStatic external fun closeStream(stream: Long)
-    @JvmStatic external fun jpeg(frame: ByteArray)
+    @JvmStatic external fun frame(codec: Int, flags: Int, ptsUs: Long, width: Int, height: Int, data: ByteArray, len: Int)
     /** How many pictures a second the camera settled on. */
     @JvmStatic external fun filming(rate: Int)
     @JvmStatic external fun failed(camera: Boolean, why: String)
@@ -65,9 +65,17 @@ object Phone {
         MicService.current?.listen(false)
     }
 
-    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int, rate: Int) = post {
-        wantsCamera = { Camera(app, front, height, quality, rate) }
+    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int, rate: Int, codec: Int, bitrateBps: Int) = post {
+        wantsCamera = { Camera(app, front, height, quality, rate, codec, bitrateBps) }
         if (allowed(CAMERA, ASK_CAMERA)) runCamera()
+    }
+
+    @JvmStatic fun requestKeyFrame() {
+        camera?.requestKeyFrame()
+    }
+
+    @JvmStatic fun setCameraBitrate(bps: Int) {
+        camera?.setBitrate(bps)
     }
 
     @JvmStatic fun stopCamera() = post {

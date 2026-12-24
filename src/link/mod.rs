@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod host;
 pub mod secure;
 pub mod sender;
+pub mod transport;
 
 use crate::audio::denoise::STRONGEST;
 use crate::camera::{HEIGHTS, RATES};

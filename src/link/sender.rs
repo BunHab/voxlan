@@ -1,18 +1,22 @@
-//! The sending end: finds a receiver, connects to it on its own, and keeps the line up.
+//! The sending end: finds a receiver, connects over a modular transport (LAN today, wired in the
+//! future), and keeps audio and paced video flowing.
 
 use super::discovery::{Found, look, short_id};
-use super::secure::{self, Channel, Me, Msg};
+use super::secure::{self, Capabilities, Channel, Me, Msg};
+use super::transport::{Connector, DatagramSender, Endpoint, LanConnector, LinkProfile, TransportKind};
 use super::{FRAME, Notify, Tuning};
 use crate::audio::denoise::Denoiser;
 use crate::audio::output::soften;
-use crate::camera::RATES;
+use crate::camera::codec::{CODEC_H264, EncodedFrame, VideoCodec};
+use crate::camera::pipeline::{EncoderFeedback, NextVideo, VideoPacer};
+use crate::camera::{CameraControl, ENCODE_CODECS, HEIGHTS, RATES};
 use crate::store::Store;
 use std::collections::HashSet;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -42,67 +46,57 @@ pub struct Status {
 
 enum Target {
     Found(Found),
-    Address(SocketAddr),
+    Endpoint { name: String, endpoint: Endpoint },
 }
 
 struct Line {
     session: u32,
     channel: Channel,
-    udp: UdpSocket,
+    /// Optional UDP datagram socket; when `None` (e.g. stream-only wired link), audio rides `channel`.
+    datagrams: Option<Box<dyn DatagramSender>>,
+    profile: LinkProfile,
     /// Next sequence number and samples waiting for a full frame.
     pending: Mutex<(u32, Vec<i16>, Vec<u8>)>,
     ours: AtomicBool,
     theirs: AtomicBool,
-    film: Mutex<Film>,
+    peer_caps: Mutex<Capabilities>,
+    pacer: Mutex<VideoPacer>,
     filmed: Condvar,
 }
-
-/// Camera frames on their way out. The network would happily queue up a second of them, so what
-/// counts is how many the computer hasn't seen.
-#[derive(Default)]
-struct Film {
-    /// Replaced by a newer one if it's still here by then.
-    next: Option<Vec<u8>>,
-    unseen: u32,
-    /// How many of those there can be at the rate they come in.
-    most: u32,
-    /// Older computers don't say what they've seen.
-    says: bool,
-    /// That was the last of it. Goes the same way, so no frame can come after.
-    off: bool,
-    over: bool,
-}
-
-/// Frames may be under way for this long, which keeps them coming over a slow Wi-Fi without
-/// letting them pile up.
-const UNDER_WAY_MS: u32 = 50;
 
 impl Line {
     fn live(&self) -> bool {
         self.ours.load(Relaxed) && self.theirs.load(Relaxed)
     }
 
-    fn film(&self, change: impl FnOnce(&mut Film)) {
-        change(&mut self.film.lock().unwrap());
+    fn pacer<R>(&self, change: impl FnOnce(&mut VideoPacer) -> R) -> R {
+        let out = change(&mut self.pacer.lock().unwrap());
         self.filmed.notify_all();
+        out
     }
 
-    /// Sends frames until the line is closed.
+    fn preferred_codec(&self) -> VideoCodec {
+        let caps = *self.peer_caps.lock().unwrap();
+        if (ENCODE_CODECS & CODEC_H264 != 0) && caps.supports_codec(VideoCodec::H264) { VideoCodec::H264 } else { VideoCodec::Mjpeg }
+    }
+
+    /// Sends paced video frames until the line is closed.
     fn roll(&self) {
         loop {
-            let film = self.film.lock().unwrap();
-            let mut film = self.filmed.wait_while(film, |f| !f.over && !f.off && (f.next.is_none() || f.says && f.unseen >= f.most)).unwrap();
-            if film.over {
+            let pacer = self.pacer.lock().unwrap();
+            let mut pacer = self.filmed.wait_while(pacer, |p| !p.ready()).unwrap();
+            if pacer.is_over() {
                 return;
             }
-            let sent = if std::mem::take(&mut film.off) {
-                drop(film);
-                self.channel.send(&Msg::VideoOff)
-            } else {
-                let jpeg = film.next.take().unwrap_or_default();
-                film.unseen += 1;
-                drop(film);
-                self.channel.send_jpeg(&jpeg)
+            let Some(next) = pacer.pop() else { continue };
+            drop(pacer);
+
+            let sent = match next {
+                NextVideo::Off => self.channel.send(&Msg::VideoOff),
+                NextVideo::Frame { seq, frame } => {
+                    let v2 = self.peer_caps.lock().unwrap().supports_video_v2() || frame.codec == VideoCodec::H264;
+                    if v2 { self.channel.send_video(seq, &frame) } else { self.channel.send_jpeg(&frame.data) }
+                }
             };
             if sent.is_err() {
                 return;
@@ -114,6 +108,7 @@ impl Line {
 struct Shared {
     store: Store,
     me: Me,
+    connector: Arc<dyn Connector>,
     status: Mutex<Status>,
     line: Mutex<Option<Arc<Line>>>,
     /// What the user asked for, picked up by the worker.
@@ -121,6 +116,7 @@ struct Shared {
     wake: Condvar,
     muted: AtomicBool,
     camera: AtomicBool,
+    camera_control: Mutex<Option<Arc<dyn CameraControl>>>,
     /// The store's tuning, where the capture thread can get at it. The boost is a factor, as bits.
     boost: AtomicU32,
     denoise: AtomicU8,
@@ -136,17 +132,24 @@ pub struct Sender(Arc<Shared>);
 impl Sender {
     /// `discover` off leaves it to [`Sender::connect`].
     pub fn start(store: Store, name: &str, discover: bool, notify: Notify) -> Sender {
+        Sender::start_with_connector(store, name, discover, Arc::new(LanConnector), notify)
+    }
+
+    /// Starts a sender using a custom transport [`Connector`] (for tests or future wired links).
+    pub fn start_with_connector(store: Store, name: &str, discover: bool, connector: Arc<dyn Connector>, notify: Notify) -> Sender {
         let s = store.get();
         let phase = if discover { Phase::Searching } else { Phase::Idle };
         let shared = Arc::new(Shared {
             store,
             me: Me { secret: s.secret, public: s.public, name: name.to_owned() },
+            connector,
             status: Mutex::new(Status { phase, nearby: vec![], error: None }),
             line: Mutex::default(),
             wanted: Mutex::default(),
             wake: Condvar::new(),
             muted: AtomicBool::new(false),
             camera: AtomicBool::new(false),
+            camera_control: Mutex::default(),
             boost: AtomicU32::default(),
             denoise: AtomicU8::default(),
             denoiser: Mutex::default(),
@@ -172,7 +175,11 @@ impl Sender {
     }
 
     pub fn connect(&self, addr: SocketAddr) {
-        self.want(Target::Address(addr));
+        self.connect_endpoint(addr.ip().to_string(), Endpoint::Lan(vec![addr]));
+    }
+
+    pub fn connect_endpoint(&self, name: String, endpoint: Endpoint) {
+        self.want(Target::Endpoint { name, endpoint });
     }
 
     fn want(&self, t: Target) {
@@ -221,10 +228,27 @@ impl Sender {
         self.0.tell(&Msg::Tuning(self.0.store.get().tuning));
     }
 
+    /// Negotiated video codec for the current connection (`H264` if both ends support it,
+    /// otherwise `Mjpeg`).
+    pub fn preferred_codec(&self) -> VideoCodec {
+        self.0.live_line().map_or(VideoCodec::Mjpeg, |l| l.preferred_codec())
+    }
+
+    /// Transport profile of the active link (`Lan` or `Wired`).
+    pub fn link_profile(&self) -> LinkProfile {
+        self.0.live_line().map_or(LinkProfile::for_kind(TransportKind::Lan), |l| l.profile)
+    }
+
+    /// Registers a handle to the active camera encoder so keyframe requests and congestion
+    /// bitrate adjustments apply immediately.
+    pub fn set_camera_control(&self, ctrl: Option<Arc<dyn CameraControl>>) {
+        *self.0.camera_control.lock().unwrap() = ctrl;
+    }
+
     pub fn camera_off(&self) {
         self.0.camera.store(false, Relaxed);
         if let Some(line) = self.0.live_line() {
-            line.film(|f| (f.next, f.off) = (None, true));
+            line.pacer(|p| p.set_off());
         }
     }
 
@@ -265,8 +289,12 @@ impl Sender {
                 for (b, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&*pcm) {
                     *b = v.to_le_bytes();
                 }
-                if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
-                    let _ = line.udp.send(packet);
+                if let Some(udp) = &line.datagrams {
+                    if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
+                        let _ = udp.send_datagram(packet);
+                    }
+                } else {
+                    let _ = line.channel.send_audio_stream(*seq, &bytes);
                 }
                 *seq += 1;
                 pcm.clear();
@@ -275,14 +303,25 @@ impl Sender {
         self.0.peak.fetch_max(peak as u32, Relaxed);
     }
 
-    /// Sent as soon as the computer has seen the ones before it.
-    pub fn push_jpeg(&self, jpeg: Vec<u8>) {
+    /// Queues an encoded camera frame (H.264 or MJPEG) for paced delivery.
+    pub fn push_video(&self, frame: EncodedFrame) {
         if self.0.camera.load(Relaxed)
             && let Some(line) = self.0.live_line()
         {
-            let rate = RATES[self.0.store.get().tuning.rate as usize];
-            line.film(|f| (f.next, f.most) = (Some(jpeg), (rate * UNDER_WAY_MS / 1000).max(2)));
+            let t = self.0.store.get().tuning;
+            let height = HEIGHTS[t.size as usize];
+            let rate = RATES[t.rate as usize];
+            let fb = line.pacer(|p| {
+                p.configure(height, rate);
+                p.push(frame)
+            });
+            self.0.apply_feedback(fb);
         }
+    }
+
+    /// Convenience helper for sending a single JPEG frame.
+    pub fn push_jpeg(&self, jpeg: Vec<u8>) {
+        self.push_video(EncodedFrame::mjpeg(jpeg));
     }
 
     pub fn take_peak(&self) -> f32 {
@@ -307,6 +346,21 @@ impl Shared {
         drop(s);
         if changed {
             (self.notify)();
+        }
+    }
+
+    fn apply_feedback(&self, fb: EncoderFeedback) {
+        if !fb.request_keyframe && fb.set_bitrate_bps.is_none() {
+            return;
+        }
+        let ctrl = self.camera_control.lock().unwrap().clone();
+        if let Some(c) = ctrl {
+            if let Some(bps) = fb.set_bitrate_bps {
+                c.set_bitrate(bps);
+            }
+            if fb.request_keyframe {
+                c.request_keyframe();
+            }
         }
     }
 
@@ -365,7 +419,7 @@ impl Shared {
             quiet_rounds = 0;
             let id = match &target {
                 Target::Found(f) => Some(f.id),
-                Target::Address(_) => None,
+                Target::Endpoint { .. } => None,
             };
             if asked && let Some(id) = &id {
                 refused.remove(id);
@@ -412,32 +466,28 @@ impl Shared {
 
     /// One whole connection, from dialling to hanging up.
     fn call(&self, target: Target, was_live: &mut bool) -> io::Result<()> {
-        let (name, addrs) = match target {
-            Target::Found(f) => (f.name, f.addrs),
-            Target::Address(a) => (a.ip().to_string(), vec![a]),
+        let (name, endpoint) = match target {
+            Target::Found(f) => (f.name, Endpoint::Lan(f.addrs)),
+            Target::Endpoint { name, endpoint } => (name, endpoint),
         };
         self.set(|s| {
             s.phase = Phase::Connecting { name };
             s.error = None;
         });
-        let stream = dial(&addrs)?;
-        let peer = stream.peer_addr()?;
-        let control = stream.try_clone()?;
-        let hs = secure::handshake(stream, &self.me, true)?;
+        let link = self.connector.connect(&endpoint)?;
+        let profile = link.profile;
+        let hs = secure::handshake_boxed(link.stream, &self.me, true)?;
         let known = self.store.trusts(&hs.key);
-        let any: std::net::IpAddr = if peer.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
-        let udp = UdpSocket::bind((any, 0))?;
-        udp.connect(peer)?;
-        // Marks it as a call, which good routers and Wi-Fi chips let through first.
-        let _ = socket2::SockRef::from(&udp).set_tos_v4(0xB8);
         let line = Arc::new(Line {
             session: hs.session,
             channel: hs.channel,
-            udp,
+            datagrams: link.datagrams,
+            profile,
             pending: Mutex::new((0, Vec::with_capacity(FRAME), vec![])),
             ours: AtomicBool::new(known),
             theirs: AtomicBool::new(false),
-            film: Mutex::default(),
+            peer_caps: Mutex::default(),
+            pacer: Mutex::new(VideoPacer::new(profile)),
             filmed: Condvar::new(),
         });
         {
@@ -448,13 +498,14 @@ impl Shared {
             }
             *slot = Some(line.clone());
         }
+        let _ = line.channel.send(&Msg::Caps(Capabilities::local(ENCODE_CODECS, profile.kind)));
         if known {
             line.channel.send(&Msg::Accept)?;
         } else {
             let (name, code) = (hs.name.clone(), hs.code);
             self.set(|s| s.phase = Phase::Pairing { name, code, ours: false });
         }
-        control.set_read_timeout(Some(Duration::from_secs(6)))?;
+        line.channel.set_read_timeout(Some(Duration::from_secs(6)))?;
 
         let pinger = line.clone();
         std::thread::spawn(move || {
@@ -467,7 +518,7 @@ impl Shared {
         std::thread::spawn(move || camera.roll());
 
         let result = self.listen(&line, &hs.key, &hs.name, known, was_live);
-        line.film(|f| f.over = true);
+        line.pacer(|p| p.set_over());
         line.channel.close();
         result
     }
@@ -478,16 +529,27 @@ impl Shared {
         loop {
             match reader.read()? {
                 Msg::Accept => line.theirs.store(true, Relaxed),
+                Msg::Caps(c) => {
+                    *line.peer_caps.lock().unwrap() = c;
+                    (self.notify)();
+                }
                 Msg::Tuning(t) if line.live() => {
                     self.tune(|now| *now = t);
                     // In case both ends changed it at once, this one has the last word.
                     line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
                     (self.notify)();
                 }
-                Msg::Seen => line.film(|f| {
-                    f.unseen = f.unseen.saturating_sub(1);
-                    f.says = true;
-                }),
+                Msg::Seen => {
+                    let fb = line.pacer(|p| p.on_ack(None));
+                    self.apply_feedback(fb);
+                }
+                Msg::VideoAck(seq) => {
+                    let fb = line.pacer(|p| p.on_ack(Some(seq)));
+                    self.apply_feedback(fb);
+                }
+                Msg::RequestKeyFrame => {
+                    self.apply_feedback(EncoderFeedback { request_keyframe: true, set_bitrate_bps: None });
+                }
                 _ => {}
             }
             if !saved && line.ours.load(Relaxed) {
@@ -506,25 +568,6 @@ impl Shared {
             }
         }
     }
-}
-
-fn dial(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
-    let start = Instant::now();
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-    for a in addrs {
-        match TcpStream::connect_timeout(a, Duration::from_millis(1500)) {
-            Ok(s) => {
-                // A deep send queue would only make the camera lag.
-                let _ = socket2::SockRef::from(&s).set_send_buffer_size(256 * 1024);
-                return Ok(s);
-            }
-            Err(e) => last = e,
-        }
-        if start.elapsed() > Duration::from_secs(6) {
-            break;
-        }
-    }
-    Err(last)
 }
 
 fn explain(e: &io::Error, during: &Phase) -> String {

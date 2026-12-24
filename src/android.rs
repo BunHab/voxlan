@@ -2,19 +2,20 @@
 
 use crate::audio::aaudio;
 use crate::audio::capture::{OnError, OnSamples};
-use crate::camera::{self, Format, OnJpeg};
+use crate::camera::codec::{EncodedFrame, VideoCodec};
+use crate::camera::{self, Format, OnFrame};
 use crate::store;
 use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// `Phone` has to be looked up on a Java thread, so it's kept from the first call in.
 static PHONE: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
 static MIC: Mutex<Option<(OnSamples, OnError)>> = Mutex::new(None);
-static CAMERA: Mutex<Option<(OnJpeg, OnError)>> = Mutex::new(None);
+static CAMERA: Mutex<Option<(OnFrame, OnError)>> = Mutex::new(None);
 
 pub fn start_mic(push: OnSamples, fail: OnError) -> Result<(), String> {
     *MIC.lock().unwrap() = Some((push, fail));
@@ -26,14 +27,33 @@ pub fn stop_mic() {
     let _ = call("stopMic", "()V", &[]);
 }
 
-pub fn start_camera(front: bool, f: Format, push: OnJpeg, fail: OnError) -> Result<(), String> {
+pub fn start_camera(front: bool, f: Format, push: OnFrame, fail: OnError) -> Result<(), String> {
     *CAMERA.lock().unwrap() = Some((push, fail));
-    call("startCamera", "(ZIII)V", &[JValue::Bool(front.into()), JValue::Int(f.height as i32), JValue::Int(f.quality as i32), JValue::Int(f.rate as i32)])
+    call(
+        "startCamera",
+        "(ZIIIII)V",
+        &[
+            JValue::Bool(front.into()),
+            JValue::Int(f.height as i32),
+            JValue::Int(f.quality as i32),
+            JValue::Int(f.rate as i32),
+            JValue::Int(f.codec as i32),
+            JValue::Int(f.bitrate_bps as i32),
+        ],
+    )
 }
 
 pub fn stop_camera() {
     *CAMERA.lock().unwrap() = None;
     let _ = call("stopCamera", "()V", &[]);
+}
+
+pub fn request_keyframe() {
+    let _ = call("requestKeyFrame", "()V", &[]);
+}
+
+pub fn set_camera_bitrate(bps: u32) {
+    let _ = call("setCameraBitrate", "(I)V", &[JValue::Int(bps as i32)]);
 }
 
 /// Quits once nothing has happened for that long. `None` calls it off.
@@ -100,11 +120,41 @@ extern "system" fn Java_app_voxlan_Phone_closeStream<'l>(_: JNIEnv<'l>, _: JClas
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_voxlan_Phone_jpeg<'l>(env: JNIEnv<'l>, _: JClass<'l>, frame: JByteArray<'l>) {
-    let push = CAMERA.lock().unwrap().as_ref().map(|(push, _)| push.clone());
-    if let (Some(push), Ok(frame)) = (push, env.convert_byte_array(&frame)) {
-        push(frame);
+extern "system" fn Java_app_voxlan_Phone_frame<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    codec: jint,
+    flags: jint,
+    pts_us: jlong,
+    width: jint,
+    height: jint,
+    data: JByteArray<'l>,
+    len: jint,
+) {
+    let Some(codec) = VideoCodec::from_u8(codec as u8) else { return };
+    let n = len.max(0) as usize;
+    if n == 0 {
+        return;
     }
+    let push = CAMERA.lock().unwrap().as_ref().map(|(push, _)| push.clone());
+    let Some(push) = push else { return };
+    let mut bytes = vec![0i8; n];
+    if env.get_byte_array_region(&data, 0, &mut bytes).is_err() {
+        return;
+    }
+    // SAFETY: `i8` and `u8` have identical layout and alignment.
+    let bytes: Vec<u8> = unsafe {
+        let mut md = std::mem::ManuallyDrop::new(bytes);
+        Vec::from_raw_parts(md.as_mut_ptr().cast::<u8>(), md.len(), md.capacity())
+    };
+    push(EncodedFrame {
+        codec,
+        keyframe: (flags & 1) != 0,
+        pts_us: pts_us.max(0) as u64,
+        width: width.clamp(0, u16::MAX as i32) as u16,
+        height: height.clamp(0, u16::MAX as i32) as u16,
+        data: Arc::new(bytes),
+    });
 }
 
 #[unsafe(no_mangle)]
