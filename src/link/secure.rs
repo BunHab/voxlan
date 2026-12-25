@@ -22,6 +22,9 @@ const TAG: usize = 16;
 pub const MAX_BODY: usize = 65_535 - TAG - 1;
 /// Session id and sequence number, in the clear, in front of each datagram.
 pub const HEADER: usize = 8;
+/// Pieces of film count from here, sound from zero. Neither may get to where the other starts, as
+/// no number can be used twice.
+pub const FILM: u32 = 1 << 31;
 
 fn bad(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
@@ -72,7 +75,8 @@ pub enum Msg {
     Muted(bool),
     /// Part of a JPEG; `true` on the last part.
     Video(bool, Vec<u8>),
-    VideoOff,
+    /// Along with which time it was on, so stragglers don't turn it back on.
+    VideoOff(u8),
     Ping,
     /// To the phone it's a request, from the phone it's how things are.
     Tuning(Tuning),
@@ -81,6 +85,18 @@ pub enum Msg {
     /// Numbered sound, for lines that don't do datagrams.
     Sound(u32, Vec<u8>),
     Lens(Lens),
+    /// Whether this computer takes H.264.
+    Codecs(bool),
+    /// The next picture should stand alone.
+    Fresh,
+    /// Numbers of the pieces that got lost.
+    Again(Vec<u32>),
+    /// The computer's clock, pieces lost out of a thousand, and milliseconds they pile up for.
+    Report(u32, u16, u16),
+    /// That clock again, and the phone's own.
+    Echo(u32, u32),
+    /// A numbered piece of H.264, for lines that don't do datagrams.
+    Film(u32, Vec<u8>),
 }
 
 fn read_frame(s: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -175,7 +191,7 @@ impl Channel {
             Msg::Muted(m) => (1, &[*m as u8]),
             Msg::Video(false, b) => (2, b),
             Msg::Video(true, b) => (3, b),
-            Msg::VideoOff => (4, &[]),
+            Msg::VideoOff(take) => (4, &[*take]),
             Msg::Ping => (5, &[]),
             Msg::Tuning(t) => {
                 let flags = t.mirror as u8 | (t.torch as u8) << 1;
@@ -187,6 +203,12 @@ impl Channel {
                 let flags = l.brightness as u8 | (l.focus as u8) << 1 | (l.white as u8) << 2 | (l.torch as u8) << 3;
                 (9, &[l.rate, l.zoom.0, l.zoom.1, flags])
             }
+            Msg::Codecs(video) => (10, &[*video as u8]),
+            Msg::Fresh => (11, &[]),
+            Msg::Again(pieces) => (12, &pieces.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<_>>()),
+            Msg::Report(clock, lost, late) => (13, &[&clock.to_be_bytes()[..], &lost.to_be_bytes(), &late.to_be_bytes()].concat()),
+            Msg::Echo(theirs, ours) => (14, &[theirs.to_be_bytes(), ours.to_be_bytes()].concat()),
+            Msg::Film(n, piece) => (15, &[&n.to_be_bytes(), &piece[..]].concat()),
         };
         self.send_raw(kind, body)
     }
@@ -247,12 +269,13 @@ impl Reader<'_> {
             return Err(bad("empty message"));
         }
         let mut body = plain.split_off(1);
+        let word = |i: usize| u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
         Ok(match plain[0] {
             0 => Msg::Accept,
             1 => Msg::Muted(body.first() == Some(&1)),
             2 => Msg::Video(false, body),
             3 => Msg::Video(true, body),
-            4 => Msg::VideoOff,
+            4 => Msg::VideoOff(body.first().copied().unwrap_or(0)),
             6 if body.len() >= 2 => {
                 let usual = Tuning::default();
                 let at = |i: usize, or: u8| body.get(i).copied().unwrap_or(or);
@@ -272,11 +295,17 @@ impl Reader<'_> {
                 Msg::Tuning(t.limited())
             }
             7 => Msg::Seen,
-            8 if body.len() > 4 => Msg::Sound(u32::from_be_bytes([body[0], body[1], body[2], body[3]]), body.split_off(4)),
+            8 if body.len() > 4 => Msg::Sound(word(0), body.split_off(4)),
             9 if body.len() >= 4 => {
                 let can = |bit: u8| body[3] >> bit & 1 != 0;
                 Msg::Lens(Lens { rate: body[0], zoom: (body[1], body[2]), brightness: can(0), focus: can(1), white: can(2), torch: can(3) })
             }
+            10 => Msg::Codecs(body.first() == Some(&1)),
+            11 => Msg::Fresh,
+            12 => Msg::Again(body.as_chunks().0.iter().map(|n| u32::from_be_bytes(*n)).collect()),
+            13 if body.len() >= 8 => Msg::Report(word(0), u16::from_be_bytes([body[4], body[5]]), u16::from_be_bytes([body[6], body[7]])),
+            14 if body.len() >= 8 => Msg::Echo(word(0), word(4)),
+            15 if body.len() > 4 => Msg::Film(word(0), body.split_off(4)),
             // Unknown kinds come from newer versions. Harmless.
             _ => Msg::Ping,
         })
@@ -316,13 +345,17 @@ mod tests {
         let (phone, desk) = pair();
         let t = Tuning { boost_db: -3, denoise: 2, size: 1, rate: 2, zoom: 27, brightness: -4, focus: 5, white: 3, effect: 1, mirror: true, torch: true };
         let l = Lens { rate: 60, zoom: (7, 70), brightness: true, focus: false, white: true, torch: true };
-        for m in [Msg::Tuning(t), Msg::Lens(l), Msg::Sound(9, vec![1, 2, 3])] {
+        let all = || {
+            let film = [Msg::Codecs(true), Msg::Fresh, Msg::Again(vec![7, 1 << 30]), Msg::Report(1 << 31, 40, 700), Msg::Echo(5, 6), Msg::Film(3, vec![4, 5])];
+            [Msg::Tuning(t), Msg::Lens(l), Msg::Sound(9, vec![1, 2, 3]), Msg::VideoOff(4)].into_iter().chain(film)
+        };
+        for m in all() {
             phone.channel.send(&m).unwrap();
         }
         let mut r = desk.channel.reader().unwrap();
-        assert_eq!(r.read().unwrap(), Msg::Tuning(t));
-        assert_eq!(r.read().unwrap(), Msg::Lens(l));
-        assert_eq!(r.read().unwrap(), Msg::Sound(9, vec![1, 2, 3]));
+        for m in all() {
+            assert_eq!(r.read().unwrap(), m);
+        }
     }
 
     #[test]

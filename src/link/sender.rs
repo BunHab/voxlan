@@ -1,13 +1,14 @@
 //! The sending end: finds a receiver, connects to it on its own, and keeps the line up.
 
 use super::discovery::{self, Found, look, short_id};
-use super::secure::{self, Channel, Me, Msg};
+use super::film::{Cutter, PIECE, Throttle, WIRE_PIECE, clock};
+use super::secure::{self, Channel, FILM, Me, Msg};
 use super::{CABLE_PORT, FRAME, Lens, Notify, Tuning};
 use crate::audio::denoise::Denoiser;
 use crate::audio::output::soften;
-use crate::camera::RATES;
+use crate::camera::{ASKED, HEIGHTS, RATES, Shot};
 use crate::store::Store;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
@@ -58,13 +59,22 @@ struct Line {
     theirs: AtomicBool,
     film: Mutex<Film>,
     filmed: Condvar,
+    cutter: Mutex<Cutter>,
+    /// The computer takes H.264.
+    video: AtomicBool,
 }
 
 /// Camera frames on their way out. The network would happily queue up a second of them, so what
 /// counts is how many the computer hasn't seen.
 #[derive(Default)]
 struct Film {
-    /// Replaced by a newer one if it's still here by then.
+    /// Which time the camera is on.
+    take: u8,
+    /// H.264, with whether each stands alone and when it was filmed. None of these can be left
+    /// out, so when they pile up they all go, and it starts over from one that stands alone.
+    reel: VecDeque<(bool, u32, Vec<u8>)>,
+    torn: bool,
+    /// A JPEG. Replaced by a newer one if it's still here by then.
     next: Option<Vec<u8>>,
     unseen: u32,
     /// How many of those there can be at the rate they come in.
@@ -79,6 +89,8 @@ struct Film {
 /// Frames may be under way for this long, which keeps them coming over a slow Wi-Fi without
 /// letting them pile up.
 const UNDER_WAY_MS: u32 = 50;
+/// More pictures than this in line means the line can't keep up.
+const MOST_IN_LINE: usize = 6;
 
 impl Line {
     fn live(&self) -> bool {
@@ -94,13 +106,19 @@ impl Line {
     fn roll(&self) {
         loop {
             let film = self.film.lock().unwrap();
-            let mut film = self.filmed.wait_while(film, |f| !f.over && !f.off && (f.next.is_none() || f.says && f.unseen >= f.most)).unwrap();
+            let mut film =
+                self.filmed.wait_while(film, |f| !f.over && !f.off && f.reel.is_empty() && (f.next.is_none() || f.says && f.unseen >= f.most)).unwrap();
             if film.over {
                 return;
             }
             let sent = if std::mem::take(&mut film.off) {
+                let take = film.take;
                 drop(film);
-                self.channel.send(&Msg::VideoOff)
+                self.channel.send(&Msg::VideoOff(take))
+            } else if let Some((key, at, data)) = film.reel.pop_front() {
+                let take = film.take;
+                drop(film);
+                self.send_film(take, key, at, &data)
             } else {
                 let jpeg = film.next.take().unwrap_or_default();
                 film.unseen += 1;
@@ -111,6 +129,26 @@ impl Line {
                 return;
             }
         }
+    }
+
+    fn send_film(&self, take: u8, key: bool, at: u32, data: &[u8]) -> io::Result<()> {
+        let mut cutter = self.cutter.lock().unwrap();
+        if self.wire.is_some() {
+            return cutter.cut(take, key, at, data, WIRE_PIECE, |n, piece| {
+                // Nothing gets lost here, so there's no need to keep any.
+                self.channel.send(&Msg::Film(n, piece.to_vec())).map(|_| vec![])
+            });
+        }
+        cutter.cut(take, key, at, data, PIECE, |n, piece| {
+            if n >= FILM {
+                return Err(io::Error::other("out of numbers"));
+            }
+            let mut sealed = vec![];
+            self.channel.seal(self.session, FILM | n, piece, &mut sealed)?;
+            // If there's no room for it right now, the computer will ask again.
+            let _ = self.udp.send(&sealed);
+            Ok(sealed)
+        })
     }
 }
 
@@ -124,6 +162,11 @@ struct Shared {
     wake: Condvar,
     muted: AtomicBool,
     camera: AtomicBool,
+    /// Counts how often it's been on.
+    take: AtomicU8,
+    /// The computer we talked to last takes H.264.
+    video: AtomicBool,
+    throttle: Mutex<Throttle>,
     lens: Mutex<Option<Lens>>,
     /// The store's tuning, where the capture thread can get at it. The boost is a factor, as bits.
     boost: AtomicU32,
@@ -151,6 +194,9 @@ impl Sender {
             wake: Condvar::new(),
             muted: AtomicBool::new(false),
             camera: AtomicBool::new(false),
+            take: AtomicU8::new(0),
+            video: AtomicBool::new(false),
+            throttle: Mutex::default(),
             lens: Mutex::default(),
             boost: AtomicU32::default(),
             denoise: AtomicU8::default(),
@@ -230,7 +276,10 @@ impl Sender {
         self.0.camera.store(false, Relaxed);
         *self.0.lens.lock().unwrap() = None;
         if let Some(line) = self.0.live_line() {
-            line.film(|f| (f.next, f.off) = (None, true));
+            line.film(|f| {
+                f.reel.clear();
+                (f.next, f.off) = (None, true);
+            });
         }
     }
 
@@ -241,7 +290,13 @@ impl Sender {
     }
 
     pub fn camera_on(&self) {
+        self.0.take.fetch_add(1, Relaxed);
         self.0.camera.store(true, Relaxed);
+    }
+
+    /// Whether to film in H.264.
+    pub fn takes_video(&self) -> bool {
+        self.0.video.load(Relaxed)
     }
 
     /// Mono, 48 kHz, any length. Called straight from the capture thread.
@@ -284,18 +339,37 @@ impl Sender {
                 }
                 *seq += 1;
                 pcm.clear();
+                if *seq == FILM {
+                    // After months. A new call has new numbers.
+                    line.channel.close();
+                }
             }
         }
         self.0.peak.fetch_max(peak as u32, Relaxed);
     }
 
-    /// Sent as soon as the computer has seen the ones before it.
-    pub fn push_jpeg(&self, jpeg: Vec<u8>) {
-        if self.0.camera.load(Relaxed)
-            && let Some(line) = self.0.live_line()
-        {
-            let rate = RATES[self.0.store.get().tuning.rate as usize];
-            line.film(|f| (f.next, f.most) = (Some(jpeg), (rate * UNDER_WAY_MS / 1000).max(2)));
+    pub fn push_shot(&self, shot: Shot) {
+        let Some(line) = self.0.live_line().filter(|_| self.0.camera.load(Relaxed)) else { return };
+        let take = self.0.take.load(Relaxed);
+        match shot {
+            // Sent as soon as the computer has seen the ones before it.
+            Shot::Jpeg(jpeg) => {
+                let rate = RATES[self.0.store.get().tuning.rate as usize];
+                line.film(|f| (f.take, f.next, f.most) = (take, Some(jpeg), (rate * UNDER_WAY_MS / 1000).max(2)));
+            }
+            Shot::Video { key, age_us, data } => line.film(|f| {
+                f.take = take;
+                if f.reel.len() >= MOST_IN_LINE {
+                    f.reel.clear();
+                    f.torn = true;
+                    ASKED.refresh();
+                }
+                if f.torn && !key {
+                    return;
+                }
+                f.torn = false;
+                f.reel.push_back((key, clock().wrapping_sub(age_us), data));
+            }),
         }
     }
 
@@ -331,6 +405,7 @@ impl Shared {
         t = t.limited();
         self.boost.store(10f32.powf(t.boost_db as f32 / 20.0).to_bits(), Relaxed);
         self.denoise.store(t.denoise, Relaxed);
+        ASKED.set_bits(self.throttle.lock().unwrap().aim(HEIGHTS[t.size as usize], RATES[t.rate as usize]));
         if t != before {
             self.store.update(|s| s.tuning = t);
         }
@@ -444,6 +519,8 @@ impl Shared {
         udp.connect(peer)?;
         // Marks it as a call, which good routers and Wi-Fi chips let through first.
         let _ = socket2::SockRef::from(&udp).set_tos_v4(0xB8);
+        // A picture that stands alone is a hundred datagrams at once.
+        let _ = socket2::SockRef::from(&udp).set_send_buffer_size(1 << 20);
         let wired = peer.ip().is_loopback() && peer.port() == CABLE_PORT;
         // Not much more than what the computer would hold back anyway.
         let (wire, sound) = wired.then(|| sync_channel(16)).unzip();
@@ -457,6 +534,8 @@ impl Shared {
             theirs: AtomicBool::new(false),
             film: Mutex::default(),
             filmed: Condvar::new(),
+            cutter: Mutex::default(),
+            video: AtomicBool::new(false),
         });
         {
             let mut slot = self.line.lock().unwrap();
@@ -528,6 +607,19 @@ impl Shared {
                     f.unseen = f.unseen.saturating_sub(1);
                     f.says = true;
                 }),
+                // Comes before it accepts us.
+                Msg::Codecs(video) => line.video.store(video, Relaxed),
+                Msg::Fresh => ASKED.refresh(),
+                Msg::Again(pieces) => {
+                    let cutter = line.cutter.lock().unwrap();
+                    for sealed in pieces.iter().filter_map(|n| cutter.again(*n)).filter(|s| !s.is_empty()) {
+                        let _ = line.udp.send(sealed);
+                    }
+                }
+                Msg::Report(theirs, lost, late) if line.live() => {
+                    line.channel.send(&Msg::Echo(theirs, clock()))?;
+                    ASKED.set_bits(self.throttle.lock().unwrap().report(lost, late));
+                }
                 _ => {}
             }
             if !saved && line.ours.load(Relaxed) {
@@ -536,6 +628,7 @@ impl Shared {
             }
             if line.live() && !*was_live {
                 *was_live = true;
+                self.video.store(line.video.load(Relaxed), Relaxed);
                 line.channel.send(&Msg::Muted(self.muted.load(Relaxed)))?;
                 line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
                 let lens = *self.lens.lock().unwrap();

@@ -1,6 +1,7 @@
-//! AVFoundation in, Core Image JPEGs out. Used by macOS and iOS alike.
+//! AVFoundation in, H.264 or Core Image JPEGs out. Used by macOS and iOS alike.
 
-use super::{Backend, EFFECTS, Format, LENS, Look, OnJpeg};
+use super::decode::{Encoder, paint};
+use super::{Backend, EFFECTS, Format, LENS, Look, OnShot, Shot};
 use crate::audio::capture::OnError;
 use crate::link::Lens;
 use dispatch2::{DispatchQueue, DispatchRetained};
@@ -12,9 +13,11 @@ use objc2_core_foundation::CGAffineTransform;
 use objc2_core_graphics::CGColorSpace;
 use objc2_core_image::{CIContext, CIImage, CIVector};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions};
-use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, mpsc};
 
 #[link(name = "ImageIO", kind = "framework")]
@@ -23,7 +26,11 @@ unsafe extern "C" {
 }
 
 struct Ivars {
-    push: OnJpeg,
+    push: OnShot,
+    /// Makes H.264, unless the computer doesn't take it or this device can't.
+    encoder: Mutex<Option<Encoder>>,
+    video: AtomicBool,
+    rate: u32,
     context: Retained<CIContext>,
     space: objc2_core_foundation::CFRetained<CGColorSpace>,
     options: Retained<NSDictionary<NSString, AnyObject>>,
@@ -47,21 +54,66 @@ define_class!(
         fn frame(&self, _: &AVCaptureOutput, sample: &CMSampleBuffer, connection: &AVCaptureConnection) {
             follow_rotation(connection);
             // AVFoundation drops frames that arrive while we're still in here.
-            if let Some(jpeg) = self.encode(sample) {
-                (self.ivars().push)(jpeg);
+            let v = self.ivars();
+            if v.video.load(Relaxed) {
+                if let Err(e) = self.film(sample) {
+                    eprintln!("voxlan: back to JPEGs: {e}");
+                    v.video.store(false, Relaxed);
+                }
+            } else if let Some(jpeg) = self.encode(sample) {
+                (v.push)(Shot::Jpeg(jpeg));
             }
         }
     }
 );
 
 impl Frames {
+    fn scale(&self) -> f64 {
+        let v = self.ivars();
+        (v.height as f64 / v.filmed.load(Relaxed) as f64).min(1.0)
+    }
+
+    fn film(&self, sample: &CMSampleBuffer) -> Result<(), String> {
+        let v = self.ivars();
+        // SAFETY: as in `encode`.
+        unsafe {
+            let Some(buffer) = sample.image_buffer() else { return Ok(()) };
+            let even = |n: usize| (n as f64 * self.scale() / 2.0).round() as i32 * 2;
+            let size = (even(CVPixelBufferGetWidth(&buffer)), even(CVPixelBufferGetHeight(&buffer)));
+            let mut encoder = v.encoder.lock().unwrap();
+            // Also when the phone is turned.
+            if encoder.as_ref().is_none_or(|e| e.size != size) {
+                *encoder = None;
+                *encoder = Some(Encoder::new(size, v.rate)?);
+            }
+            let encoder = encoder.as_mut().ok_or("no encoder")?;
+            let look = *v.look.lock().unwrap();
+            let filmed = sample.presentation_time_stamp();
+            if self.scale() == 1.0 && look.effect == 0 && !look.mirror {
+                return encoder.encode(&buffer, filmed, v.push.clone());
+            }
+            let canvas = encoder.canvas().ok_or("nothing to paint on")?;
+            paint(&v.context, &self.develop(&buffer), &canvas, &v.space);
+            encoder.encode(&canvas, filmed, v.push.clone())
+        }
+    }
+
     fn encode(&self, sample: &CMSampleBuffer) -> Option<Vec<u8>> {
         let v = self.ivars();
         // SAFETY: the sample buffer is valid for the callback; Core Image only reads from it.
         unsafe {
-            let buffer = sample.image_buffer()?;
-            let mut image = CIImage::imageWithCVImageBuffer(&buffer);
-            let scale = v.height as f64 / v.filmed.load(Relaxed) as f64;
+            let image = self.develop(&*sample.image_buffer()?);
+            v.context.JPEGRepresentationOfImage_colorSpace_options(&image, &v.space, &v.options).map(|d| d.to_vec())
+        }
+    }
+
+    /// Shrunk, tinted and mirrored.
+    fn develop(&self, buffer: &CVPixelBuffer) -> Retained<CIImage> {
+        let v = self.ivars();
+        // SAFETY: Core Image only reads from it.
+        unsafe {
+            let mut image = CIImage::imageWithCVImageBuffer(buffer);
+            let scale = self.scale();
             if scale < 1.0 {
                 image = image.imageByApplyingTransform(CGAffineTransform { a: scale, b: 0.0, c: 0.0, d: scale, tx: 0.0, ty: 0.0 });
             }
@@ -74,7 +126,7 @@ impl Frames {
                 let tx = e.origin.x * 2.0 + e.size.width;
                 image = image.imageByApplyingTransform(CGAffineTransform { a: -1.0, b: 0.0, c: 0.0, d: 1.0, tx, ty: 0.0 });
             }
-            v.context.JPEGRepresentationOfImage_colorSpace_options(&image, &v.space, &v.options).map(|d| d.to_vec())
+            image
         }
     }
 }
@@ -116,7 +168,7 @@ impl Backend for Session {
     }
 }
 
-pub fn start(front: bool, want: Format, look: Look, push: OnJpeg, _fail: OnError) -> Result<Box<dyn Backend>, String> {
+pub fn start(front: bool, want: Format, look: Look, push: OnShot, _fail: OnError) -> Result<Box<dyn Backend>, String> {
     let (tx, granted) = mpsc::channel();
     rune::Camera::request_permission(move |p| {
         let _ = tx.send(p == rune::MediaPermission::Granted);
@@ -140,7 +192,18 @@ pub fn start(front: bool, want: Format, look: Look, push: OnJpeg, _fail: OnError
         let space = CGColorSpace::new_device_rgb().ok_or("no RGB color space")?;
         let quality = NSNumber::new_f64(want.quality as f64 / 100.0);
         let options = NSDictionary::from_slices(&[kCGImageDestinationLossyCompressionQuality], &[&**quality as &AnyObject]);
-        let ivars = Ivars { push, context: CIContext::context(), space, options, height: want.height, filmed: AtomicU32::new(720), look: Mutex::new(look) };
+        let ivars = Ivars {
+            push,
+            encoder: Mutex::default(),
+            video: AtomicBool::new(want.video),
+            rate: want.rate,
+            context: CIContext::context(),
+            space,
+            options,
+            height: want.height,
+            filmed: AtomicU32::new(720),
+            look: Mutex::new(look),
+        };
         let frames = Frames::alloc().set_ivars(ivars);
         let frames: Retained<Frames> = msg_send![super(frames), init];
         let queue = DispatchQueue::new("app.voxlan.camera", None);

@@ -3,6 +3,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use voxlan::camera::{Picture, Shot};
 use voxlan::link::host::Host;
 use voxlan::link::sender::{Phase, Sender};
 use voxlan::link::{FRAME, FRAME_MS, Notify, RATE};
@@ -184,21 +185,81 @@ fn mute_and_camera_state_get_across() {
     assert_eq!(rms(&talk(&h, &s, 200)), 0.0);
 
     let jpeg = vec![7u8; 150_000];
-    s.push_jpeg(jpeg.clone());
+    let first = |limit| h.feed().next(0, limit).and_then(|(n, p)| Some((n, p.jpeg()?.into_owned())));
+    s.push_shot(Shot::Jpeg(jpeg.clone()));
     s.camera_on();
-    s.push_jpeg(jpeg.clone());
-    let (n, got) = h.feed().next(0, Duration::from_secs(3)).expect("frame");
-    assert_eq!((n, &*got), (1, &jpeg));
+    s.push_shot(Shot::Jpeg(jpeg.clone()));
+    assert!(first(Duration::from_secs(3)) == Some((1, jpeg.clone())));
     // Faster than they can be sent, which must not leave the computer looking at an old one.
     for i in 0..100 {
-        s.push_jpeg(vec![i; 150_000]);
+        s.push_shot(Shot::Jpeg(vec![i; 150_000]));
     }
-    wait("the newest frame", || h.feed().next(0, Duration::from_millis(100)).is_some_and(|(_, jpeg)| jpeg[0] == 99));
-    s.push_jpeg(jpeg);
+    wait("the newest frame", || first(Duration::from_millis(100)).is_some_and(|(_, jpeg)| jpeg[0] == 99));
+    s.push_shot(Shot::Jpeg(jpeg));
     s.camera_off();
     wait("camera off", || !h.feed().on());
     std::thread::sleep(Duration::from_millis(200));
     assert!(!h.feed().on());
+}
+
+/// Twelve pictures, 320 by 180, of which the first stands alone.
+fn clip() -> Vec<Vec<u8>> {
+    let all = include_bytes!("clip.h264");
+    let starts: Vec<usize> = all.windows(5).enumerate().filter(|(_, w)| w[..4] == [0, 0, 0, 1] && w[4] & 31 == 9).map(|(i, _)| i).collect();
+    let ends = starts.iter().skip(1).copied().chain([all.len()]);
+    starts.iter().zip(ends).map(|(a, b)| all[*a..b].to_vec()).collect()
+}
+
+fn film(h: &Host, s: &Sender) {
+    if voxlan::camera::decode::Decoder::new().is_none() {
+        assert!(!s.takes_video());
+        return eprintln!("no decoder here");
+    }
+    wait("the codec", || s.takes_video());
+    let clip = clip();
+    assert_eq!(clip.len(), 12);
+    // Twice, as if it was turned off and on in between.
+    for _ in 0..2 {
+        s.camera_on();
+        let feed = h.feed();
+        let looking = std::thread::spawn(move || {
+            let (mut seen, mut got) = (feed.count(), vec![]);
+            let start = Instant::now();
+            while got.len() < 12 && start.elapsed() < Duration::from_secs(5) {
+                if let Some((n, p)) = feed.next(seen, Duration::from_millis(100)) {
+                    seen = n;
+                    got.push(p);
+                }
+            }
+            got
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        for (i, data) in clip.iter().enumerate() {
+            s.push_shot(Shot::Video { key: i == 0, age_us: 5000, data: data.clone() });
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let got = looking.join().unwrap();
+        // Looking at each one is up to whoever looks, so one may slip through.
+        assert!(got.len() >= 11, "{}", got.len());
+        assert!(got.iter().all(|p| matches!(**p, Picture::Video(_))));
+        let jpeg = got[5].jpeg().expect("a JPEG for OBS");
+        assert_eq!(jpeg[..2], [0xFF, 0xD8]);
+        s.camera_off();
+        wait("camera off", || !h.feed().on());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!h.feed().on());
+    }
+    let ms = h.sources()[0].camera_delay();
+    assert!(ms < 200, "{ms}");
+}
+
+#[test]
+fn film_gets_across() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    film(&h, &s);
 }
 
 /// What adb does with a phone on a cable: whatever connects over there comes out over here.
@@ -229,6 +290,7 @@ fn a_cable_carries_everything() {
     pair(&h, &s);
     assert!(rms(&talk(&h, &s, 1000)[RATE as usize / 2..]) > 0.3);
     assert!(h.sources()[0].wired());
+    film(&h, &s);
 }
 
 #[test]

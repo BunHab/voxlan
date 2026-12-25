@@ -2,7 +2,7 @@
 
 use crate::audio::aaudio;
 use crate::audio::capture::{OnError, OnSamples};
-use crate::camera::{self, EFFECTS, Format, Look, OnJpeg};
+use crate::camera::{self, EFFECTS, Format, Look, OnShot, Shot};
 use crate::link::Lens;
 use crate::store;
 use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
@@ -14,7 +14,7 @@ use std::time::Duration;
 /// `Phone` has to be looked up on a Java thread, so it's kept from the first call in.
 static PHONE: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
 static MIC: Mutex<Option<(OnSamples, OnError)>> = Mutex::new(None);
-static CAMERA: Mutex<Option<(OnJpeg, OnError)>> = Mutex::new(None);
+static CAMERA: Mutex<Option<(OnShot, OnError)>> = Mutex::new(None);
 
 pub fn start_mic(push: OnSamples, fail: OnError) -> Result<(), String> {
     *MIC.lock().unwrap() = Some((push, fail));
@@ -26,9 +26,10 @@ pub fn stop_mic() {
     let _ = call("stopMic", "()V", &[]);
 }
 
-pub fn start_camera(front: bool, f: Format, push: OnJpeg, fail: OnError) -> Result<(), String> {
+pub fn start_camera(front: bool, f: Format, push: OnShot, fail: OnError) -> Result<(), String> {
     *CAMERA.lock().unwrap() = Some((push, fail));
-    call("startCamera", "(ZIII)V", &[JValue::Bool(front.into()), JValue::Int(f.height as i32), JValue::Int(f.quality as i32), JValue::Int(f.rate as i32)])
+    let [height, quality, rate] = [f.height, f.quality, f.rate].map(|n| JValue::Int(n as i32));
+    call("startCamera", "(ZIIIZ)V", &[JValue::Bool(front.into()), height, quality, rate, JValue::Bool(f.video.into())])
 }
 
 pub fn stop_camera() {
@@ -118,8 +119,22 @@ extern "system" fn Java_app_voxlan_Phone_closeStream<'l>(_: JNIEnv<'l>, _: JClas
 extern "system" fn Java_app_voxlan_Phone_jpeg<'l>(env: JNIEnv<'l>, _: JClass<'l>, frame: JByteArray<'l>) {
     let push = CAMERA.lock().unwrap().as_ref().map(|(push, _)| push.clone());
     if let (Some(push), Ok(frame)) = (push, env.convert_byte_array(&frame)) {
-        push(frame);
+        push(Shot::Jpeg(frame));
     }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_film<'l>(env: JNIEnv<'l>, _: JClass<'l>, data: JByteArray<'l>, key: jboolean, age: jint) {
+    let push = CAMERA.lock().unwrap().as_ref().map(|(push, _)| push.clone());
+    if let (Some(push), Ok(data)) = (push, env.convert_byte_array(&data)) {
+        push(Shot::Video { key: key != 0, age_us: age.max(0) as u32, data });
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_voxlan_Phone_asked<'l>(_: JNIEnv<'l>, _: JClass<'l>) -> jint {
+    let (bits, fresh) = camera::ASKED.take();
+    if fresh { -(bits as jint) } else { bits as jint }
 }
 
 #[unsafe(no_mangle)]

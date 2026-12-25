@@ -1,10 +1,18 @@
-//! This device's camera, as a stream of JPEGs.
+//! This device's camera, and pictures from the phone's.
 //!
-//! Every frame stands alone, so there is nothing to resync after a hiccup and OBS can read it
-//! as is.
+//! They travel as H.264, which every phone has a chip for. Where one end can't, it's JPEGs.
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[path = "h264_apple.rs"]
+pub mod decode;
+#[cfg(windows)]
+#[path = "decode_windows.rs"]
+pub mod decode;
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+#[path = "decode_none.rs"]
+pub mod decode;
 pub mod web;
 #[cfg(windows)]
 #[path = "windows_webcam.rs"]
@@ -12,14 +20,89 @@ pub mod webcam;
 #[cfg(target_os = "linux")]
 #[path = "linux_webcam.rs"]
 pub mod webcam;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub mod yuv;
 
 use crate::audio::capture::OnError;
 use crate::link::{Lens, Tuning};
+use rune::NativeSurface;
+use rune::native_surface::{ByteFrame, Format as Layout};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-pub type OnJpeg = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+/// One picture on its way out.
+pub enum Shot {
+    Jpeg(Vec<u8>),
+    /// H.264 with start codes. `key` if it stands alone.
+    Video {
+        key: bool,
+        age_us: u32,
+        data: Vec<u8>,
+    },
+}
+
+pub type OnShot = Arc<dyn Fn(Shot) + Send + Sync>;
+
+/// One picture that came in.
+pub enum Picture {
+    Jpeg(Vec<u8>),
+    Video(decode::Decoded),
+}
+
+impl Picture {
+    pub fn show(&self, on: &NativeSurface, id: u64) {
+        let jpeg = match self {
+            Picture::Jpeg(j) => j,
+            Picture::Video(d) => return d.show(on, id),
+        };
+        let limits = rune_jpeg::DecodeLimits { max_width: 4096, max_height: 4096, ..Default::default() };
+        if let Ok(d) = rune_jpeg::decode_rgba8(jpeg, limits) {
+            let (width, height) = (d.info.width, d.info.height);
+            let _ = on.push_bytes(ByteFrame { width, height, format: Layout::Rgbx, color: Default::default(), planes: [d.pixels, vec![]] }, id);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn size(&self) -> Option<(u32, u32)> {
+        match self {
+            Picture::Jpeg(j) => rune_jpeg::decode_info(j, Default::default()).ok().map(|i| (i.width, i.height)),
+            Picture::Video(d) => Some(d.planes().size()),
+        }
+    }
+
+    /// What browsers and OBS take.
+    pub fn jpeg(&self) -> Option<Cow<'_, [u8]>> {
+        match self {
+            Picture::Jpeg(j) => Some(j.into()),
+            Picture::Video(d) => d.jpeg().map(Cow::Owned),
+        }
+    }
+}
+
+/// What the computer would like from the encoder.
+pub struct Asked {
+    bits: AtomicU32,
+    fresh: AtomicBool,
+}
+
+pub static ASKED: Asked = Asked { bits: AtomicU32::new(4_000_000), fresh: AtomicBool::new(false) };
+
+impl Asked {
+    pub fn set_bits(&self, bits: u32) {
+        self.bits.store(bits, Relaxed);
+    }
+
+    /// The next picture should stand alone.
+    pub fn refresh(&self) {
+        self.fresh.store(true, Relaxed);
+    }
+
+    /// Bits a second, and whether the next picture should stand alone.
+    pub fn take(&self) -> (u32, bool) {
+        (self.bits.load(Relaxed), self.fresh.swap(false, Relaxed))
+    }
+}
 
 /// How tall the picture can be. Smaller ones are quicker to squeeze and to send.
 pub const HEIGHTS: [u32; 5] = [240, 360, 540, 720, 1080];
@@ -66,29 +149,33 @@ trait Backend: Send {
 #[derive(Clone, Copy)]
 pub struct Format {
     pub height: u32,
-    /// Out of 100, which would hardly be squeezed at all.
+    /// For JPEGs. Out of 100, which would hardly be squeezed at all.
     pub quality: u32,
     pub rate: u32,
+    /// Send H.264 if this device can.
+    pub video: bool,
 }
 
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "ios", target_os = "android"));
 /// Phones have one on each side.
 pub const HAS_TWO: bool = cfg!(any(target_os = "ios", target_os = "android"));
 
+/// Which side, `true` being the one facing you, which of [`HEIGHTS`] and [`RATES`], and whether
+/// the computer takes H.264.
+pub type Settings = (bool, u8, u8, bool);
+
 /// Films until dropped.
 pub struct Camera {
     backend: Box<dyn Backend>,
     look: Look,
-    /// See [`Camera::start`].
-    pub settings: (bool, u8, u8),
+    pub settings: Settings,
 }
 
 impl Camera {
-    /// Which side, `true` being the one facing you, and which of [`HEIGHTS`] and [`RATES`].
-    pub fn start(settings: (bool, u8, u8), look: Look, push: OnJpeg, fail: OnError) -> Result<Camera, String> {
-        let (front, size, rate) = settings;
+    pub fn start(settings: Settings, look: Look, push: OnShot, fail: OnError) -> Result<Camera, String> {
+        let (front, size, rate, video) = settings;
         let height = HEIGHTS[size as usize];
-        let format = Format { height, quality: if height < 720 { 60 } else { 65 }, rate: RATES[rate as usize] };
+        let format = Format { height, quality: if height < 720 { 60 } else { 65 }, rate: RATES[rate as usize], video };
         *LENS.lock().unwrap() = None;
         backend(front, format, look, push, fail).map(|backend| Camera { backend, look, settings })
     }
@@ -102,12 +189,12 @@ impl Camera {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn backend(front: bool, format: Format, look: Look, push: OnJpeg, fail: OnError) -> Result<Box<dyn Backend>, String> {
+fn backend(front: bool, format: Format, look: Look, push: OnShot, fail: OnError) -> Result<Box<dyn Backend>, String> {
     apple::start(front, format, look, push, fail)
 }
 
 #[cfg(target_os = "android")]
-fn backend(front: bool, format: Format, look: Look, push: OnJpeg, fail: OnError) -> Result<Box<dyn Backend>, String> {
+fn backend(front: bool, format: Format, look: Look, push: OnShot, fail: OnError) -> Result<Box<dyn Backend>, String> {
     crate::android::look(look);
     crate::android::start_camera(front, format, push, fail)?;
     struct Stop;
@@ -125,6 +212,6 @@ fn backend(front: bool, format: Format, look: Look, push: OnJpeg, fail: OnError)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
-fn backend(_: bool, _: Format, _: Look, _: OnJpeg, _: OnError) -> Result<Box<dyn Backend>, String> {
+fn backend(_: bool, _: Format, _: Look, _: OnShot, _: OnError) -> Result<Box<dyn Backend>, String> {
     Err("Sending this computer's camera isn't supported yet.".into())
 }

@@ -44,6 +44,10 @@ object Phone {
     @JvmStatic external fun streamed(stream: Long): Int
     @JvmStatic external fun closeStream(stream: Long)
     @JvmStatic external fun jpeg(frame: ByteArray)
+    /** H.264. [key] if it stands alone, [age] in microseconds. */
+    @JvmStatic external fun film(data: ByteArray, key: Boolean, age: Int)
+    /** Bits a second. Negative if the next picture should stand alone. */
+    @JvmStatic external fun asked(): Int
     /** What the camera settled on: pictures a second, how far it zooms in tenths, and a bit each for light, focus, white and lamp. */
     @JvmStatic external fun filming(rate: Int, out: Int, closest: Int, can: Int)
     @JvmStatic external fun failed(camera: Boolean, why: String)
@@ -66,8 +70,8 @@ object Phone {
         MicService.current?.listen(false)
     }
 
-    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int, rate: Int) = post {
-        wantsCamera = { Camera(app, front, height, quality, rate) }
+    @JvmStatic fun startCamera(front: Boolean, height: Int, quality: Int, rate: Int, video: Boolean) = post {
+        wantsCamera = { Camera(app, front, height, quality, rate, video) }
         if (allowed(CAMERA, ASK_CAMERA)) runCamera()
     }
 

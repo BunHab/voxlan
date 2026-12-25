@@ -3,17 +3,16 @@
 
 use crate::audio::capture::Mic;
 use crate::audio::output::{self, Speaker};
-use crate::camera::{self, Camera, web::Web};
+use crate::camera::{self, Camera, Shot, web::Web};
 use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::link::usb::Usb;
 use crate::link::{Cable, Lens, Notify, Tuning, discovery};
 use crate::store::{Store, device_name};
-use rune::native_surface::{ByteFrame, Format};
 use rune::{Live, NativeSurface};
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,8 +51,10 @@ pub struct ReceiveView {
     pub outputs: Vec<Output>,
     pub output: Option<Output>,
     pub camera_url: Option<String>,
-    /// Camera frames that came in over the last second.
+    /// Camera frames that made it to the screen over the last second.
     pub fps: u32,
+    /// How long they took to get here. Zero if there's no telling.
+    pub camera_ms: u32,
     /// The phone is playing through the speakers right now.
     pub listening: bool,
     /// See [`crate::store::Settings::mute_tests`].
@@ -117,6 +118,8 @@ struct Inner {
     trouble: Mutex<Option<String>>,
     /// Nobody is looking at a hidden window, so don't decode or animate for it.
     visible: AtomicBool,
+    /// Camera frames handed to the window so far.
+    shown: AtomicU64,
     listen: AtomicBool,
     /// The list of audio devices is out of date.
     stale: AtomicBool,
@@ -184,6 +187,7 @@ impl Engine {
                 camera: Mutex::default(),
                 trouble: Mutex::default(),
                 visible: AtomicBool::new(true),
+                shown: AtomicU64::new(0),
                 listen: AtomicBool::new(false),
                 stale: AtomicBool::new(false),
                 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -505,8 +509,9 @@ struct Work {
     webcam: Option<bool>,
     /// The system's own parts have been looked after once.
     settled: bool,
-    /// When the camera's frames were last counted, how many there had been, and the rate since.
-    frames: Option<(Instant, u64, u32)>,
+    /// When the camera's frames were last counted, how many had been handed to the window and drawn
+    /// by then, and the rate since.
+    frames: Option<(Instant, (u64, u64), u32)>,
     last_live: Option<Instant>,
     live: bool,
     /// What Android was last told about quitting.
@@ -571,7 +576,7 @@ impl Work {
         }
 
         let look = settings.tuning.into();
-        let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.size, settings.tuning.rate));
+        let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.size, settings.tuning.rate, s.takes_video()));
         if self.camera.as_ref().map(|c| c.settings) != want {
             self.camera = None;
             match want {
@@ -582,9 +587,9 @@ impl Work {
                 Some(asked) => {
                     s.camera_on();
                     let to = Arc::downgrade(s);
-                    let push = Arc::new(move |jpeg: Vec<u8>| {
+                    let push = Arc::new(move |shot: Shot| {
                         if let Some(s) = to.upgrade() {
-                            s.push_jpeg(jpeg);
+                            s.push_shot(shot);
                         }
                     });
                     let complain = e.inner.complain();
@@ -734,11 +739,15 @@ impl Work {
         }
         let feed = h.feed();
         let camera_url = feed.on().then(|| e.camera_url()).flatten();
-        let (since, before, _) = *self.frames.get_or_insert((Instant::now(), feed.count(), 0));
+        let count = (e.inner.shown.load(Relaxed), e.preview.counts().0);
+        let (since, before, _) = *self.frames.get_or_insert((Instant::now(), count, 0));
         if since.elapsed() >= Duration::from_secs(1) {
-            let rate = feed.count().saturating_sub(before) as f32 / since.elapsed().as_secs_f32();
-            self.frames = Some((Instant::now(), feed.count(), rate.round() as u32));
+            let (new, drawn) = (count.0 - before.0, count.1.saturating_sub(before.1));
+            // Some may have come too close together to all be drawn. Without a graphics chip nobody counts.
+            let seen = if count.1 > 0 { new.min(drawn) } else { new };
+            self.frames = Some((Instant::now(), count, (seen as f32 / since.elapsed().as_secs_f32()).round() as u32));
         }
+        let camera_ms = h.sources().iter().map(|s| s.camera_delay()).max().unwrap_or(0);
 
         let out_loud = self.speaker.is_some() && output.as_ref().is_some_and(|o| !o.cable);
 
@@ -749,6 +758,8 @@ impl Work {
             output,
             camera_url,
             fps: self.frames.map_or(0, |(.., rate)| rate),
+            // Rounded for the same reason.
+            camera_ms: camera_ms.div_ceil(5) * 5,
             listening: self.ear.is_some() || out_loud,
             mute_tests: settings.mute_tests,
             can_add_mic: self.can_add_mic(),
@@ -816,18 +827,22 @@ fn webcam(feed: &Feed) -> Result<(), String> {
     let mut open = None;
     let (mut seen, mut picture) = (0, vec![]);
     while feed.on() {
-        let Some((n, jpeg)) = feed.next(seen, Duration::from_millis(500)) else { continue };
+        // Unpacking them is work, so only while someone looks.
+        if open.as_ref().is_some_and(|cam: &Webcam| cam.wanted().is_none()) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let Some((n, new)) = feed.next(seen, Duration::from_millis(500)) else { continue };
         seen = n;
         let cam = match &mut open {
             Some(cam) => cam,
             None => {
-                let Ok(about) = rune_jpeg::decode_info(&jpeg, Default::default()) else { continue };
-                open.insert(Webcam::open(about.width.max(about.height))?)
+                let Some((width, height)) = new.size() else { continue };
+                open.insert(Webcam::open(width.max(height))?)
             }
         };
-        // Unpacking them is work, so only while someone looks.
         if let Some((width, height)) = cam.wanted()
-            && yuv::paint(&jpeg, width, height, &mut picture).is_some()
+            && yuv::paint(&new, width, height, &mut picture).is_some()
         {
             cam.show(width, height, &picture)?;
         }
@@ -867,21 +882,14 @@ fn preview(e: &Engine, feed: &Feed, on: &AtomicBool) {
     let mut seen = 0;
     let mut id = 0;
     while on.load(Relaxed) && feed.on() {
-        let Some((n, jpeg)) = feed.next(seen, Duration::from_millis(500)) else { continue };
+        let Some((n, picture)) = feed.next(seen, Duration::from_millis(500)) else { continue };
         seen = n;
         id += 1;
-        if let Some(f) = decode(&jpeg) {
-            let _ = e.preview.push_bytes(f, id);
-        }
+        picture.show(&e.preview, id);
+        e.inner.shown.fetch_add(1, Relaxed);
     }
     e.preview.clear();
     on.store(false, Relaxed);
-}
-
-fn decode(jpeg: &[u8]) -> Option<ByteFrame> {
-    let limits = rune_jpeg::DecodeLimits { max_width: 4096, max_height: 4096, ..Default::default() };
-    let d = rune_jpeg::decode_rgba8(jpeg, limits).ok()?;
-    Some(ByteFrame { width: d.info.width, height: d.info.height, format: Format::Rgbx, color: Default::default(), planes: [d.pixels, vec![]] })
 }
 
 /// The rings start out hidden behind the button.

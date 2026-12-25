@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Display
@@ -32,8 +33,8 @@ import kotlin.math.roundToInt
 /** What can change while it films. Same units as `Tuning` in `src/link/mod.rs`. */
 class Look(val zoom: Int, val brightness: Int, val focus: Int, val white: Int, val mirror: Boolean, val torch: Boolean, val colors: FloatArray)
 
-/** Pictures [height] tall from one of the phone's cameras, up to [rate] a second, squeezed to JPEG. */
-class Camera(context: Context, private val front: Boolean, private val height: Int, private val quality: Int, private val rate: Int) {
+/** Pictures [height] tall from one of the phone's cameras, up to [rate] a second, as H.264 if [video] or else JPEGs. */
+class Camera(context: Context, private val front: Boolean, private val height: Int, private val quality: Int, private val rate: Int, private var video: Boolean) {
     private val manager = context.getSystemService(CameraManager::class.java)
     private val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
     private val thread = HandlerThread("voxlan-camera", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -42,6 +43,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
 
     private lateinit var about: CameraCharacteristics
     private var shrinker: Shrinker? = null
+    private var film: Film? = null
     private var surface: Surface? = null
     private var speed: Range<Int>? = null
     private var device: CameraDevice? = null
@@ -52,6 +54,8 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     private var rush = false
     private var frames = 0
     private var since = 0L
+    /** How the screen was held when the film was put in. */
+    private var turned = 0
     @Volatile private var closed = false
 
     private class Slot(size: Int) {
@@ -60,7 +64,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     }
 
     // Squeezing takes the longest, so a few go at once. They still leave in order.
-    private val idle = ArrayBlockingQueue<Slot>(SQUEEZERS + 1).apply { repeat(SQUEEZERS + 1) { add(Slot(width * height * 3 / 2)) } }
+    private val idle by lazy { ArrayBlockingQueue<Slot>(SQUEEZERS + 1).apply { repeat(SQUEEZERS + 1) { add(Slot(width * height * 3 / 2)) } } }
     private val squeezers = Executors.newFixedThreadPool(SQUEEZERS)
     private val mail = Executors.newSingleThreadExecutor()
 
@@ -100,8 +104,8 @@ class Camera(context: Context, private val front: Boolean, private val height: I
         about = manager.getCameraCharacteristics(id)
         shrinker = Shrinker(width).also {
             look?.let { l -> it.show(l) }
-            it.film.setOnFrameAvailableListener({ grab() }, handler)
-            surface = Surface(it.film)
+            it.lens.setOnFrameAvailableListener({ grab() }, handler)
+            surface = Surface(it.lens)
         }
         rush = rate > 60 && hurry()
         if (!rush) walk()
@@ -137,7 +141,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     }
 
     private fun use(size: Size, speed: Range<Int>?) {
-        shrinker!!.film.setDefaultBufferSize(size.width, size.height)
+        shrinker!!.lens.setDefaultBufferSize(size.width, size.height)
         this.speed = speed
         val (out, closest) = zooms()
         val can = listOf(
@@ -201,6 +205,7 @@ class Camera(context: Context, private val front: Boolean, private val height: I
         handler.post {
             device?.close()
             surface?.release()
+            dropFilm()
             shrinker?.close()
             squeezers.shutdown()
             mail.shutdown()
@@ -278,14 +283,23 @@ class Camera(context: Context, private val front: Boolean, private val height: I
     private fun grab() {
         val shrinker = shrinker ?: return
         if (closed) return
-        shrinker.film.updateTexImage()
+        shrinker.lens.updateTexImage()
         if (rush && !keepsUp()) return stumble()
-        // All of them still busy: better to skip one than to fall behind.
-        val slot = idle.poll() ?: return
         val screen = display.rotation * 90
         // Phones film upright when their screen is, tablets may not.
         val sideways = (about[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90) % 180 == 0
         val (w, h) = if ((screen % 180 == 0) != sideways) height to width else width to height
+        if (video) {
+            try {
+                return film(shrinker, w, h, screen)
+            } catch (e: Exception) {
+                Log.w("voxlan", "back to JPEGs", e)
+                dropFilm()
+                video = false
+            }
+        }
+        // All of them still busy: better to skip one than to fall behind.
+        val slot = idle.poll() ?: return
         shrinker.shrink(w, h, screen, front, slot.picture)
         val job = squeezers.submit(Callable {
             try {
@@ -297,6 +311,26 @@ class Camera(context: Context, private val front: Boolean, private val height: I
             }
         })
         mail.execute { Phone.jpeg(job.get()) }
+    }
+
+    private fun film(shrinker: Shrinker, w: Int, h: Int, screen: Int) {
+        val asked = Phone.asked()
+        // Turned pictures are of another size, which takes another one.
+        if (turned != screen) dropFilm()
+        val film = film ?: Film(w, h, rate, Math.abs(asked)) { handler.post { if (!closed) { dropFilm(); video = false } } }.also {
+            film = it
+            turned = screen
+            shrinker.aim(it.canvas)
+        }
+        film.heed(asked)
+        shrinker.film(film.width, film.height, screen, front)
+    }
+
+    private fun dropFilm() {
+        val old = film ?: return
+        film = null
+        shrinker?.aim(null)
+        old.close()
     }
 
     /** Some phones promise 120 a second, then hand over fewer than they would have at 60. */

@@ -308,6 +308,7 @@ fn camera(s: &mut State, tab: Tab) {
     let mut v = scene::receiving(vec![Phone { lens: Some(scene::LENS), ..scene::phone(true) }]);
     v.camera_url = Some("http://127.0.0.1:47802/camera".into());
     v.fps = 60;
+    v.camera_ms = 45;
     s.view = View::Receive(v);
     s.tab = tab;
     let _ = s.preview.push_bytes(rune::native_surface::synthetic(1280, 720, 3), 1);

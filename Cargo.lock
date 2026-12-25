@@ -667,6 +667,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1046,6 +1052,21 @@ checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
  "objc2",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-video-toolbox"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05bf9a3c14831a7d9641b0d81d87dd913ee238a012b2fde27db5a84b56f5df3e"
+dependencies = [
+ "bitflags",
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
 ]
 
 [[package]]
@@ -2321,6 +2342,7 @@ dependencies = [
  "getrandom 0.3.4",
  "if-addrs 0.16.0",
  "jni",
+ "jpeg-encoder",
  "libc",
  "mdns-sd",
  "nnnoiseless",
@@ -2333,6 +2355,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-ui-kit",
+ "objc2-video-toolbox",
  "rune",
  "rune-jpeg",
  "rune-kit",

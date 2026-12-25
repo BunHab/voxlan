@@ -1,21 +1,33 @@
 //! The receiving end: accepts phones, mixes their microphones and hands out camera frames.
 
 use super::discovery::{self, Beacon};
-use super::secure::{self, Channel, HEADER, Me, Msg};
+use super::film::{Gather, Pace, clock};
+use super::secure::{self, Channel, FILM, HEADER, Me, Msg};
 use super::{FRAME, Lens, Notify, STREAM_PORT, Tuning};
 use crate::audio::jitter::Jitter;
+use crate::camera::{Picture, decode::Decoder};
 use crate::store::Store;
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 /// More phones than anyone owns, few enough that strangers can't pile up connections.
 const MAX_SOURCES: usize = 8;
 /// A 1080p JPEG is well under this.
 const MAX_JPEG: usize = 4 << 20;
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
+/// How often the phone hears how its pictures are getting through.
+const REPORT: Duration = Duration::from_millis(500);
+
+/// What the thread that puts pictures together gets to hear.
+enum Reel {
+    Piece(u32, Vec<u8>),
+    End(u8),
+}
 
 /// One connected phone.
 pub struct Source {
@@ -36,6 +48,11 @@ pub struct Source {
     lens: Mutex<Option<Lens>>,
     wired: AtomicBool,
     peak: AtomicU32,
+    /// Only there once it has filmed.
+    reel: Mutex<Option<SyncSender<Reel>>>,
+    /// How far the phone's clock is ahead, and how long the answer took that says so.
+    ahead: Mutex<Option<(u32, u32)>>,
+    delay: AtomicU32,
 }
 
 impl Source {
@@ -88,13 +105,18 @@ impl Source {
         if mic > 0.0 { mic } else { self.ear.lock().unwrap().latency_ms() }
     }
 
+    /// From the phone's lens to being ready for the screen, in milliseconds. Zero if there's no telling.
+    pub fn camera_delay(&self) -> u32 {
+        self.delay.load(Relaxed)
+    }
+
     /// Loudest sample since the last call, `0.0..=1.0`.
     pub fn take_peak(&self) -> f32 {
         self.peak.swap(0, Relaxed) as f32 / 32768.0
     }
 }
 
-/// The newest camera frame, as the JPEG it arrived as.
+/// The newest camera frame.
 #[derive(Default)]
 pub struct Feed {
     state: Mutex<FeedState>,
@@ -106,7 +128,9 @@ struct FeedState {
     /// First phone to turn its camera on keeps the feed until it turns it off.
     owner: Option<u32>,
     count: u64,
-    jpeg: Option<Arc<Vec<u8>>>,
+    picture: Option<Arc<Picture>>,
+    /// When someone last looked.
+    looked: Option<Instant>,
 }
 
 impl Feed {
@@ -115,10 +139,17 @@ impl Feed {
     }
 
     /// Waits for a frame newer than `seen`.
-    pub fn next(&self, seen: u64, limit: Duration) -> Option<(u64, Arc<Vec<u8>>)> {
-        let s = self.state.lock().unwrap();
-        let (s, _) = self.fresh.wait_timeout_while(s, limit, |s| s.count <= seen || s.jpeg.is_none()).unwrap();
-        (s.count > seen).then(|| s.jpeg.clone().map(|j| (s.count, j))).flatten()
+    pub fn next(&self, seen: u64, limit: Duration) -> Option<(u64, Arc<Picture>)> {
+        let mut s = self.state.lock().unwrap();
+        s.looked = Some(Instant::now());
+        let (mut s, _) = self.fresh.wait_timeout_while(s, limit, |s| s.count <= seen || s.picture.is_none()).unwrap();
+        s.looked = Some(Instant::now());
+        (s.count > seen).then(|| s.picture.clone().map(|p| (s.count, p))).flatten()
+    }
+
+    /// Unpacking pictures is work, so only while someone looks.
+    fn watched(&self) -> bool {
+        self.state.lock().unwrap().looked.is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
     }
 
     /// How many frames there have been.
@@ -126,23 +157,28 @@ impl Feed {
         self.state.lock().unwrap().count
     }
 
-    /// Returns true when this frame started the feed.
-    fn put(&self, from: u32, jpeg: Vec<u8>) -> bool {
+    /// Returns true if it wasn't on before.
+    fn start(&self, from: u32) -> bool {
         let mut s = self.state.lock().unwrap();
         let started = s.owner.is_none();
-        if *s.owner.get_or_insert(from) == from {
+        s.owner.get_or_insert(from);
+        started
+    }
+
+    fn put(&self, from: u32, picture: Picture) {
+        let mut s = self.state.lock().unwrap();
+        if s.owner == Some(from) {
             s.count += 1;
-            s.jpeg = Some(Arc::new(jpeg));
+            s.picture = Some(Arc::new(picture));
             self.fresh.notify_all();
         }
-        started
     }
 
     fn end(&self, from: u32) {
         let mut s = self.state.lock().unwrap();
         if s.owner == Some(from) {
             s.owner = None;
-            s.jpeg = None;
+            s.picture = None;
         }
     }
 }
@@ -279,6 +315,8 @@ fn bind() -> io::Result<(TcpListener, UdpSocket)> {
     let at = |port| {
         let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, tcp.local_addr()?.port()))?;
+        // Pictures come as a hundred datagrams at once.
+        let _ = socket2::SockRef::from(&udp).set_recv_buffer_size(2 << 20);
         Ok((tcp, udp))
     };
     at(STREAM_PORT).or_else(|_: io::Error| at(0)).or_else(|_| at(0))
@@ -311,7 +349,7 @@ fn accept(shared: &Arc<Shared>, tcp: &TcpListener) {
     }
 }
 
-fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
+fn serve(shared: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
     let control = stream.try_clone()?;
     let hs = secure::handshake(stream, &shared.me, false)?;
     let known = shared.store.trusts(&hs.key);
@@ -331,7 +369,12 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
         lens: Mutex::default(),
         wired: AtomicBool::new(false),
         peak: AtomicU32::new(0),
+        reel: Mutex::default(),
+        ahead: Mutex::default(),
+        delay: AtomicU32::new(0),
     });
+    // Finding out can take a moment. Once it's on the list the user may accept it, which has to come second.
+    source.channel.send(&Msg::Codecs(decodes()))?;
     {
         let mut all = shared.sources.lock().unwrap();
         // A phone that changed networks comes back before its old connection times out.
@@ -343,13 +386,14 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
     (shared.notify)();
     let result = listen(shared, &source, &control, known);
     shared.sources.lock().unwrap().retain(|s| !Arc::ptr_eq(s, &source));
+    *source.reel.lock().unwrap() = None;
     shared.feed.end(source.session);
     source.channel.close();
     (shared.notify)();
     result
 }
 
-fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) -> io::Result<()> {
+fn listen(shared: &Arc<Shared>, source: &Arc<Source>, control: &TcpStream, known: bool) -> io::Result<()> {
     // The sender pings every two seconds, so six of silence means it's gone.
     control.set_read_timeout(Some(Duration::from_secs(6)))?;
     if known {
@@ -394,17 +438,39 @@ fn listen(shared: &Shared, source: &Source, control: &TcpStream, known: bool) ->
                     continue;
                 }
                 source.channel.send(&Msg::Seen)?;
-                if !shared.feed.put(source.session, std::mem::take(&mut jpeg)) {
+                let started = shared.feed.start(source.session);
+                shared.feed.put(source.session, Picture::Jpeg(std::mem::take(&mut jpeg)));
+                if !started {
                     continue;
                 }
             }
             Msg::Video(..) => continue,
-            Msg::VideoOff => {
+            Msg::Film(n, piece) => {
+                if source.live() {
+                    filmed(shared, source, Reel::Piece(n, piece));
+                }
+                continue;
+            }
+            Msg::VideoOff(take) => {
                 jpeg.clear();
+                if source.reel.lock().unwrap().is_some() {
+                    filmed(shared, source, Reel::End(take));
+                }
                 *source.lens.lock().unwrap() = None;
                 shared.feed.end(source.session);
             }
-            Msg::Seen => continue,
+            Msg::Echo(ours, theirs) => {
+                let trip = clock().wrapping_sub(ours);
+                let mut ahead = source.ahead.lock().unwrap();
+                // The quickest says it best. Clocks drift, so it doesn't count forever.
+                if ahead.is_none_or(|(_, best)| trip <= best + best / 50 + 50) {
+                    *ahead = Some((theirs.wrapping_sub(ours.wrapping_add(trip / 2)), trip));
+                } else if let Some((_, best)) = &mut *ahead {
+                    *best += *best / 50 + 50;
+                }
+                continue;
+            }
+            Msg::Seen | Msg::Codecs(_) | Msg::Fresh | Msg::Again(_) | Msg::Report(..) => continue,
             Msg::Ping => {
                 source.channel.send(&Msg::Ping)?;
                 if !source.live() && started.elapsed() > PAIRING_TIMEOUT {
@@ -436,17 +502,124 @@ fn hurry() {
     }
 }
 
-fn receive(shared: &Shared, udp: &UdpSocket) {
+fn receive(shared: &Arc<Shared>, udp: &UdpSocket) {
     hurry();
     let mut buf = [0; 2048];
+    // Or a piece of film.
     let mut pcm = [0; 2048];
     while !shared.stop.load(Relaxed) {
         let Ok((n, _)) = udp.recv_from(&mut buf) else { continue };
         let Some((session, seq, sealed)) = secure::header(&buf[..n]) else { continue };
         let source = shared.sources.lock().unwrap().iter().find(|s| s.session == session && s.live()).cloned();
         let Some(source) = source else { continue };
-        if let Some(n) = source.channel.open(seq, sealed, &mut pcm) {
+        let Some(n) = source.channel.open(seq, sealed, &mut pcm) else { continue };
+        if seq >= FILM {
+            filmed(shared, &source, Reel::Piece(seq - FILM, pcm[..n].to_vec()));
+        } else {
             heard(shared, &source, seq, &pcm[..n]);
+        }
+    }
+}
+
+/// Whether this computer can show H.264. Finding out takes a moment, but only once.
+fn decodes() -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    // On a thread of its own, as decoders are picky about those.
+    *CAN.get_or_init(|| std::thread::spawn(|| Decoder::new().is_some()).join().unwrap_or(false))
+}
+
+fn filmed(shared: &Arc<Shared>, source: &Arc<Source>, what: Reel) {
+    let mut reel = source.reel.lock().unwrap();
+    let to = reel.get_or_insert_with(|| {
+        let (to, from) = sync_channel(2048);
+        // It ends with the source, so it can't be what keeps that around.
+        let (shared, source) = (shared.clone(), Arc::downgrade(source));
+        std::thread::spawn(move || {
+            hurry();
+            project(&shared, &source, &from);
+        });
+        to
+    });
+    let _ = match what {
+        Reel::End(_) => to.send(what).is_ok(),
+        // With that much in line, a few more lost ones don't matter.
+        Reel::Piece(..) => to.try_send(what).is_ok(),
+    };
+}
+
+/// Turns pieces into pictures and hands them out, evenly spaced.
+fn project(shared: &Shared, source: &Weak<Source>, from: &Receiver<Reel>) {
+    hurry();
+    let Some(mut decoder) = Decoder::new() else { return };
+    let (mut gather, mut pace) = (Gather::default(), Pace::default());
+    let mut ready: VecDeque<(Instant, u32, Picture)> = VecDeque::new();
+    let mut reported = Instant::now();
+    loop {
+        let now = Instant::now();
+        let nap = match ready.front() {
+            Some((due, ..)) => due.saturating_duration_since(now),
+            None if shared.feed.on() => Duration::from_millis(10),
+            None => Duration::from_secs(1),
+        };
+        let what = match from.recv_timeout(nap) {
+            Ok(what) => Some(what),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let Some(source) = source.upgrade() else { return };
+        let now = Instant::now();
+        match what {
+            Some(Reel::Piece(n, body)) => {
+                if gather.push(n, &body, now) && shared.feed.start(source.session) {
+                    (shared.notify)();
+                }
+            }
+            Some(Reel::End(take)) => {
+                gather.end(take);
+                ready.clear();
+                source.delay.store(0, Relaxed);
+                shared.feed.end(source.session);
+                (shared.notify)();
+            }
+            None => {}
+        }
+        if !shared.feed.watched() {
+            gather.start_over();
+            ready.clear();
+            continue;
+        }
+
+        while let Some(whole) = gather.next(now) {
+            match decoder.decode(&whole.data) {
+                Ok(Some(d)) => {
+                    let wait = pace.wait(whole.at, clock());
+                    ready.push_back((Instant::now() + wait, whole.at, Picture::Video(d)));
+                }
+                Ok(None) => {}
+                Err(_) => gather.start_over(),
+            }
+        }
+        while ready.front().is_some_and(|(due, ..)| *due <= Instant::now()) {
+            let Some((_, at, picture)) = ready.pop_front() else { break };
+            shared.feed.put(source.session, picture);
+            if let Some((ahead, _)) = *source.ahead.lock().unwrap() {
+                let took = clock().wrapping_add(ahead).wrapping_sub(at) as i32 / 1000;
+                let before = source.delay.load(Relaxed) as i32;
+                let smooth = if before == 0 { took } else { before + (took - before) / 8 };
+                source.delay.store(smooth.clamp(1, 5000) as u32, Relaxed);
+            }
+        }
+
+        let (again, fresh) = gather.wants(now);
+        if !again.is_empty() {
+            let _ = source.channel.send(&Msg::Again(again));
+        }
+        if fresh {
+            let _ = source.channel.send(&Msg::Fresh);
+        }
+        if shared.feed.on() && now - reported > REPORT {
+            reported = now;
+            let _ = source.channel.send(&Msg::Report(clock(), gather.take_lost(), pace.take_late()));
         }
     }
 }

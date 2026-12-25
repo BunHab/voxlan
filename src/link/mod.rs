@@ -1,11 +1,13 @@
 //! Everything that crosses the network.
 //!
 //! A sender finds a receiver, they shake hands over TCP, and from then on microphone audio goes
-//! over UDP (late audio is worthless) while state and camera frames share the TCP connection.
+//! over UDP (late audio is worthless), and so does the camera, see [`film`]. The rest, and JPEGs
+//! for computers that need them, share the TCP connection.
 
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod bonjour;
 pub mod discovery;
+pub mod film;
 pub mod host;
 pub mod secure;
 pub mod sender;

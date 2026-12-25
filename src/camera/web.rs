@@ -1,5 +1,5 @@
 //! Serves the camera at http://127.0.0.1:47802/camera so OBS (and its virtual camera) can use
-//! it. The phone's JPEGs are passed along untouched, and only this computer can connect.
+//! it, as JPEGs one after the other. Only this computer can connect.
 
 use crate::link::host::Feed;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -79,8 +79,9 @@ fn serve(c: &TcpStream, port: u16, feed: &Feed, stop: &AtomicBool) -> io::Result
     )?;
     let mut seen = 0;
     while !stop.load(Relaxed) {
-        if let Some((n, jpeg)) = feed.next(seen, Duration::from_secs(1)) {
+        if let Some((n, picture)) = feed.next(seen, Duration::from_secs(1)) {
             seen = n;
+            let Some(jpeg) = picture.jpeg() else { continue };
             write!(c, "Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len())?;
             c.write_all(&jpeg)?;
             // Browsers only show a frame once they've seen where it ends.

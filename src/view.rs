@@ -262,7 +262,11 @@ fn live_phone(p: &Phone, k: &Kit) -> El {
 
 fn picture(s: &State, url: &str, v: &ReceiveView, k: &Kit) -> El {
     let url = url.to_owned();
-    let rate = if v.fps > 0 { format!("{} fps", v.fps) } else { String::new() };
+    let rate = match (v.fps, v.camera_ms) {
+        (0, _) => String::new(),
+        (fps, 0) => format!("{fps} fps"),
+        (fps, ms) => format!("{fps} fps, {ms} ms"),
+    };
     let add = Button::new("Add webcam").on_press(|s: &mut State| s.run(|e| e.toggle_webcam())).build(k).key("add-webcam");
     col()
         .w_full()
