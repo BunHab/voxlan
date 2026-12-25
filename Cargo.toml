@@ -1,6 +1,6 @@
 [package]
 name = "voxlan"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Use your phone as a wireless mic (and camera) over your own network"
 license = "MIT"
