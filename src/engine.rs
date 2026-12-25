@@ -159,6 +159,7 @@ impl Engine {
         static ONE: Mutex<Option<Engine>> = Mutex::new(None);
         let mut one = ONE.lock().unwrap();
         if let Some(e) = &*one {
+            e.preview.set_waker(ui.clone());
             *e.inner.ui.lock().unwrap() = Some(ui);
             return e.clone();
         }
@@ -166,6 +167,9 @@ impl Engine {
     }
 
     fn new(ui: rune::Waker) -> Engine {
+        // Without it, pictures would only be drawn when something else changes, like the meter.
+        let preview = NativeSurface::new();
+        preview.set_waker(ui.clone());
         let store = Store::open();
         let settings = store.get();
         let sends = settings.sends.unwrap_or(SENDS_BY_DEFAULT);
@@ -186,7 +190,7 @@ impl Engine {
                 usb: Mutex::default(),
             }),
             glow: Live::new(glow(0.0)),
-            preview: NativeSurface::new(),
+            preview,
         };
         engine.inner.become_role(sends);
         let e = engine.clone();
