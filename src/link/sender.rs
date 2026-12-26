@@ -269,9 +269,18 @@ impl Sender {
         self.0.wake.notify_all();
     }
 
+    pub fn muted(&self) -> bool {
+        self.0.muted.load(Relaxed)
+    }
+
+    /// Takes effect right away. [`Sender::send_muted`] tells the computer.
     pub fn set_muted(&self, muted: bool) {
         self.0.muted.store(muted, Relaxed);
-        self.0.tell(&Msg::Muted(muted));
+    }
+
+    /// Can wait on the network.
+    pub fn send_muted(&self) {
+        self.0.tell(&Msg::Muted(self.muted()));
     }
 
     /// Takes effect right away. [`Sender::send_tuning`] tells the computer.
@@ -620,6 +629,11 @@ impl Shared {
                     self.tune(|now| *now = t);
                     // In case both ends changed it at once, this one has the last word.
                     line.channel.send(&Msg::Tuning(self.store.get().tuning))?;
+                    (self.notify)();
+                }
+                Msg::Muted(m) if line.live() => {
+                    self.muted.store(m, Relaxed);
+                    line.channel.send(&Msg::Muted(m))?;
                     (self.notify)();
                 }
                 Msg::Seen => line.film(|f| {

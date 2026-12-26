@@ -69,6 +69,12 @@ impl Source {
         self.muted.load(Relaxed)
     }
 
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Relaxed);
+        self.jitter.lock().unwrap().muted = muted;
+        self.ear.lock().unwrap().muted = muted;
+    }
+
     /// The sound comes over a USB cable.
     pub fn wired(&self) -> bool {
         self.wired.load(Relaxed)
@@ -249,6 +255,18 @@ impl Host {
         }
     }
 
+    /// Tells every phone to be quiet, or to go on if they all are.
+    pub fn toggle_mute(&self) {
+        let phones: Vec<_> = self.sources().into_iter().filter(|s| s.live()).collect();
+        let mute = !phones.iter().all(|s| s.muted());
+        for s in phones {
+            // Right away. Older ones don't listen either.
+            s.set_muted(mute);
+            let _ = s.channel.send(&Msg::Muted(mute));
+        }
+        (self.shared.notify)();
+    }
+
     pub fn drop_source(&self, session: u32) {
         if let Some(s) = self.sources().iter().find(|s| s.session == session) {
             s.channel.close();
@@ -405,11 +423,7 @@ fn listen(shared: &Arc<Shared>, source: &Arc<Source>, control: &TcpStream, known
     loop {
         match reader.read()? {
             Msg::Accept => source.theirs.store(true, Relaxed),
-            Msg::Muted(m) => {
-                source.muted.store(m, Relaxed);
-                source.jitter.lock().unwrap().muted = m;
-                source.ear.lock().unwrap().muted = m;
-            }
+            Msg::Muted(m) => source.set_muted(m),
             Msg::Tuning(t) => {
                 // The phone repeats what it was told. While there's more on the way, that's old news.
                 let left = source.told.load(Relaxed).saturating_sub(1);
@@ -627,7 +641,7 @@ fn project(shared: &Shared, source: &Weak<Source>, from: &Receiver<Reel>) {
 /// One frame of sound, and maybe the one before it again in case that got lost.
 fn heard(shared: &Shared, source: &Source, seq: u32, pcm: &[u8]) {
     let (pcm, before) = pcm.split_at(pcm.len().min(FRAME * 2));
-    if pcm.len() != FRAME * 2 {
+    if pcm.len() != FRAME * 2 || source.muted() {
         return;
     }
     if before.len() == FRAME * 2

@@ -48,6 +48,8 @@ pub struct State {
     pub wide: f32,
     tall: f32,
     parts: [f32; 2],
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub desk: crate::desk::Desk,
 }
 
 impl State {
@@ -67,6 +69,8 @@ impl State {
             wide: SIZE.0,
             tall: SIZE.1,
             parts: [0.0; 2],
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            desk: Default::default(),
         }
     }
 
@@ -183,6 +187,10 @@ fn run(app: App<State>) {
     #[cfg(target_os = "macos")]
     let app = app.titlebar(rune::Titlebar::new(view::TITLEBAR));
     let handle = app.handle();
+    if !headless() {
+        let to = handle.clone();
+        handle.update(move |s, _| crate::desk::settle(s, to));
+    }
     // Not release_gpu_when_closed: at this Rune revision, updates while the window is closed then
     // trip an assertion and take the app down in debug builds.
     app.keep_running()

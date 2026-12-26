@@ -1,6 +1,8 @@
 pub mod app;
 pub mod audio;
 pub mod camera;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod desk;
 pub mod engine;
 pub mod link;
 pub mod store;

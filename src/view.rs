@@ -5,6 +5,8 @@ use crate::engine::{Phone, ReceiveView, SENDS_BY_DEFAULT, SendView, View};
 use crate::link::sender::Phase;
 use crate::link::{Cable, FARTHEST, Lens, Tuning};
 use rune::{Align, Color, Cx, El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, icon, row, text};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use rune_kit::ShortcutRecorder;
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, SegmentedControl, Select, SelectOption, SelectState, Slider,
     Switch, TextInput,
@@ -507,6 +509,11 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k);
     let page = col().w_full().grow(1.0).min_h(0.0).px(2.0).key("options").scroll(ScrollSpec::default()).child(line("Mode".into()).child(roles));
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let page = page.child(line("Mute shortcut".into()).child(mute_key(s, k))).children(
+        // Nobody would guess the second half.
+        s.desk.mute_key.is_recording().then(|| quiet(k, "Press the keys together. Backspace leaves you without a shortcut.")),
+    );
     let v = match &s.view {
         View::Receive(v) => v,
         View::Send(v) if cfg!(any(target_os = "ios", target_os = "android", feature = "snap")) => return page.child(patience(v.patience, k)),
@@ -536,6 +543,16 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         page = page.child(line(p.name.clone()).key(format!("bye-{session}")).child(bye));
     }
     page
+}
+
+/// Works while another app is in front, so in the middle of a game too.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn mute_key(s: &State, k: &Kit) -> El {
+    ShortcutRecorder::new("mute-key", &s.desk.mute_key, |s: &mut State| &mut s.desk.mute_key)
+        .label("Mute shortcut")
+        .width(170.0)
+        .on_change(crate::desk::set_mute_key)
+        .build(k)
 }
 
 /// What's left to do before a cable works.

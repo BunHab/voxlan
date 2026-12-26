@@ -37,12 +37,25 @@ pub struct Settings {
     pub mute_tests: bool,
     /// Look for phones on a USB cable too.
     pub usb: bool,
+    /// The shortcut that mutes the phone, such as "ctrl+shift+m".
+    pub mute_key: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let (secret, public) = crate::link::secure::keypair();
-        Settings { secret, public, trusted: vec![], sends: None, output: None, tuning: Tuning::default(), patience: 30, mute_tests: true, usb: false }
+        Settings {
+            secret,
+            public,
+            trusted: vec![],
+            sends: None,
+            output: None,
+            tuning: Tuning::default(),
+            patience: 30,
+            mute_tests: true,
+            usb: false,
+            mute_key: None,
+        }
     }
 }
 

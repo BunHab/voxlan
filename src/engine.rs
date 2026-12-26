@@ -248,10 +248,24 @@ impl Engine {
         }
     }
 
+    /// This device's microphone, or all the phones that are connected.
     pub fn toggle_mute(&self) {
-        let muted = !self.inner.muted.fetch_xor(true, Relaxed);
-        self.sending(move |s| s.set_muted(muted));
+        if let Some(s) = self.sender() {
+            s.set_muted(!s.muted());
+            self.sending(|s| s.send_muted());
+        } else if let Some(h) = self.host() {
+            std::thread::spawn(move || h.toggle_mute());
+        }
         self.inner.bell.ring();
+    }
+
+    /// See [`crate::store::Settings::mute_key`].
+    pub fn mute_key(&self) -> Option<String> {
+        self.inner.store.get().mute_key
+    }
+
+    pub fn set_mute_key(&self, key: Option<String>) {
+        self.inner.store.update(|s| s.mute_key = key);
     }
 
     /// `None` turns it off; `Some(true)` is the side facing you.
@@ -575,6 +589,10 @@ impl Work {
             }
         }
 
+        // The computer may have changed it. This outlasts switching sides.
+        let muted = s.muted();
+        e.inner.muted.store(muted, Relaxed);
+
         let look = settings.tuning.into();
         let want = e.inner.camera.lock().unwrap().map(|front| (front, settings.tuning.size, settings.tuning.rate, s.takes_video()));
         if self.camera.as_ref().map(|c| c.settings) != want {
@@ -621,7 +639,7 @@ impl Work {
         }
         View::Send(SendView {
             status,
-            muted: e.inner.muted.load(Relaxed),
+            muted,
             tuning: settings.tuning,
             patience: settings.patience,
             camera: self.camera.as_ref().map(|c| c.settings.0),

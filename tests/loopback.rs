@@ -181,6 +181,7 @@ fn mute_and_camera_state_get_across() {
     s.connect(addr);
     pair(&h, &s);
     s.set_muted(true);
+    s.send_muted();
     wait("mute", || h.sources()[0].muted());
     assert_eq!(rms(&talk(&h, &s, 200)), 0.0);
 
@@ -200,6 +201,28 @@ fn mute_and_camera_state_get_across() {
     wait("camera off", || !h.feed().on());
     std::thread::sleep(Duration::from_millis(200));
     assert!(!h.feed().on());
+}
+
+#[test]
+fn the_computer_can_mute_the_phone() {
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    assert!(rms(&talk(&h, &s, 1000)[RATE as usize / 2..]) > 0.3);
+    h.toggle_mute();
+    wait("mute", || s.muted());
+    // What's left fades out.
+    assert_eq!(rms(&talk(&h, &s, 500)[RATE as usize / 4..]), 0.0);
+    h.toggle_mute();
+    wait("the phone", || !s.muted());
+    assert!(rms(&talk(&h, &s, 1000)[RATE as usize / 2..]) > 0.3);
+    // One that was muted on the phone comes back from here too.
+    s.set_muted(true);
+    s.send_muted();
+    wait("its answer", || h.sources()[0].muted());
+    h.toggle_mute();
+    wait("the phone", || !s.muted());
 }
 
 /// Twelve pictures, 320 by 180, of which the first stands alone.

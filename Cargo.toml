@@ -33,6 +33,7 @@ getrandom = "0.3"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["desktop-shell", "macos-standard-menus"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["extra-widgets"] }
 mdns-sd = { version = "0.23", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
