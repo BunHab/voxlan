@@ -262,11 +262,46 @@ fn film_gets_across() {
     film(&h, &s);
 }
 
+/// Passes calls on, but every tenth datagram gets lost.
+fn bad_wifi_to(port: u16) -> SocketAddr {
+    let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let at = tcp.local_addr().unwrap();
+    let udp = std::net::UdpSocket::bind(at).unwrap();
+    pass_on(tcp, port);
+    std::thread::spawn(move || {
+        let mut buf = [0; 2048];
+        for i in 0u32.. {
+            let Ok((n, _)) = udp.recv_from(&mut buf) else { return };
+            if i % 10 != 9 {
+                let _ = udp.send_to(&buf[..n], (Ipv4Addr::LOCALHOST, port));
+            }
+        }
+    });
+    at
+}
+
+#[test]
+fn a_lost_packet_of_sound_goes_unnoticed() {
+    let (h, _) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(bad_wifi_to(h.port()));
+    pair(&h, &s);
+    let heard = talk(&h, &s, 4000);
+    // Every frame has more than two whole waves in it, so a quiet one is missing something.
+    let frames: Vec<&[f32]> = heard[RATE as usize..].chunks(FRAME).collect();
+    let gaps = frames.iter().filter(|f| rms(f) < 0.3).count();
+    // A tenth of them would be 60. A busy machine can still be late with a few.
+    assert!(gaps < 10, "{gaps} of {}", frames.len());
+}
+
 /// What adb does with a phone on a cable: whatever connects over there comes out over here.
 fn cable_to(port: u16) {
-    let phone = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, voxlan::link::CABLE_PORT)).unwrap();
+    pass_on(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, voxlan::link::CABLE_PORT)).unwrap(), port);
+}
+
+fn pass_on(from: std::net::TcpListener, port: u16) {
     std::thread::spawn(move || {
-        for a in phone.incoming().flatten() {
+        for a in from.incoming().flatten() {
             let b = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
                 std::thread::spawn(move || {

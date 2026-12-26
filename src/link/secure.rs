@@ -85,8 +85,11 @@ pub enum Msg {
     /// Numbered sound, for lines that don't do datagrams.
     Sound(u32, Vec<u8>),
     Lens(Lens),
-    /// Whether this computer takes H.264.
-    Codecs(bool),
+    /// Whether this computer takes H.264, and sound that comes twice.
+    Codecs {
+        video: bool,
+        twice: bool,
+    },
     /// The next picture should stand alone.
     Fresh,
     /// Numbers of the pieces that got lost.
@@ -203,7 +206,7 @@ impl Channel {
                 let flags = l.brightness as u8 | (l.focus as u8) << 1 | (l.white as u8) << 2 | (l.torch as u8) << 3;
                 (9, &[l.rate, l.zoom.0, l.zoom.1, flags])
             }
-            Msg::Codecs(video) => (10, &[*video as u8]),
+            Msg::Codecs { video, twice } => (10, &[*video as u8, *twice as u8]),
             Msg::Fresh => (11, &[]),
             Msg::Again(pieces) => (12, &pieces.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<_>>()),
             Msg::Report(clock, lost, late) => (13, &[&clock.to_be_bytes()[..], &lost.to_be_bytes(), &late.to_be_bytes()].concat()),
@@ -300,7 +303,7 @@ impl Reader<'_> {
                 let can = |bit: u8| body[3] >> bit & 1 != 0;
                 Msg::Lens(Lens { rate: body[0], zoom: (body[1], body[2]), brightness: can(0), focus: can(1), white: can(2), torch: can(3) })
             }
-            10 => Msg::Codecs(body.first() == Some(&1)),
+            10 => Msg::Codecs { video: body.first() == Some(&1), twice: body.get(1) == Some(&1) },
             11 => Msg::Fresh,
             12 => Msg::Again(body.as_chunks().0.iter().map(|n| u32::from_be_bytes(*n)).collect()),
             13 if body.len() >= 8 => Msg::Report(word(0), u16::from_be_bytes([body[4], body[5]]), u16::from_be_bytes([body[6], body[7]])),
@@ -346,7 +349,15 @@ mod tests {
         let t = Tuning { boost_db: -3, denoise: 2, size: 1, rate: 2, zoom: 27, brightness: -4, focus: 5, white: 3, effect: 1, mirror: true, torch: true };
         let l = Lens { rate: 60, zoom: (7, 70), brightness: true, focus: false, white: true, torch: true };
         let all = || {
-            let film = [Msg::Codecs(true), Msg::Fresh, Msg::Again(vec![7, 1 << 30]), Msg::Report(1 << 31, 40, 700), Msg::Echo(5, 6), Msg::Film(3, vec![4, 5])];
+            let film = [
+                Msg::Codecs { video: true, twice: false },
+                Msg::Codecs { video: false, twice: true },
+                Msg::Fresh,
+                Msg::Again(vec![7, 1 << 30]),
+                Msg::Report(1 << 31, 40, 700),
+                Msg::Echo(5, 6),
+                Msg::Film(3, vec![4, 5]),
+            ];
             [Msg::Tuning(t), Msg::Lens(l), Msg::Sound(9, vec![1, 2, 3]), Msg::VideoOff(4)].into_iter().chain(film)
         };
         for m in all() {

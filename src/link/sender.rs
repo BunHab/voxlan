@@ -53,8 +53,9 @@ struct Line {
     udp: UdpSocket,
     /// A cable has no datagrams, so there the sound goes this way.
     wire: Option<SyncSender<(u32, [u8; FRAME * 2])>>,
-    /// Next sequence number and samples waiting for a full frame.
-    pending: Mutex<(u32, Vec<i16>, Vec<u8>)>,
+    pending: Mutex<Pending>,
+    /// The computer takes every frame of sound a second time along with the next one.
+    twice: AtomicBool,
     ours: AtomicBool,
     theirs: AtomicBool,
     film: Mutex<Film>,
@@ -62,6 +63,17 @@ struct Line {
     cutter: Mutex<Cutter>,
     /// The computer takes H.264.
     video: AtomicBool,
+}
+
+/// Sound on its way out.
+struct Pending {
+    /// Number of the next frame.
+    seq: u32,
+    /// Samples waiting for a full one.
+    pcm: Vec<i16>,
+    /// The last one that went out.
+    before: [u8; FRAME * 2],
+    packet: Vec<u8>,
 }
 
 /// Camera frames on their way out. The network would happily queue up a second of them, so what
@@ -303,7 +315,7 @@ impl Sender {
     pub fn push_audio(&self, samples: &[f32]) {
         let Some(line) = self.0.live_line() else { return };
         if self.0.muted.load(Relaxed) {
-            line.pending.lock().unwrap().1.clear();
+            line.pending.lock().unwrap().pcm.clear();
             return;
         }
         let mut denoiser = self.0.denoiser.lock().unwrap();
@@ -320,7 +332,8 @@ impl Sender {
             }
         };
         let mut p = line.pending.lock().unwrap();
-        let (seq, pcm, packet) = &mut *p;
+        let Pending { seq, pcm, before, packet } = &mut *p;
+        let twice = line.twice.load(Relaxed);
         let boost = f32::from_bits(self.0.boost.load(Relaxed));
         let mut peak = 0;
         for s in samples {
@@ -334,8 +347,13 @@ impl Sender {
                 }
                 if let Some(wire) = &line.wire {
                     let _ = wire.try_send((*seq, bytes));
-                } else if line.channel.seal(line.session, *seq, &bytes, packet).is_ok() {
-                    let _ = line.udp.send(packet);
+                } else {
+                    let both = [bytes, *before];
+                    let body = if twice && *seq > 0 { both.as_flattened() } else { &both[0] };
+                    if line.channel.seal(line.session, *seq, body, packet).is_ok() {
+                        let _ = line.udp.send(packet);
+                    }
+                    *before = bytes;
                 }
                 *seq += 1;
                 pcm.clear();
@@ -529,7 +547,8 @@ impl Shared {
             channel: hs.channel,
             udp,
             wire,
-            pending: Mutex::new((0, Vec::with_capacity(FRAME), vec![])),
+            pending: Mutex::new(Pending { seq: 0, pcm: Vec::with_capacity(FRAME), before: [0; FRAME * 2], packet: vec![] }),
+            twice: AtomicBool::new(false),
             ours: AtomicBool::new(known),
             theirs: AtomicBool::new(false),
             film: Mutex::default(),
@@ -608,7 +627,10 @@ impl Shared {
                     f.says = true;
                 }),
                 // Comes before it accepts us.
-                Msg::Codecs(video) => line.video.store(video, Relaxed),
+                Msg::Codecs { video, twice } => {
+                    line.video.store(video, Relaxed);
+                    line.twice.store(twice, Relaxed);
+                }
                 Msg::Fresh => ASKED.refresh(),
                 Msg::Again(pieces) => {
                     let cutter = line.cutter.lock().unwrap();

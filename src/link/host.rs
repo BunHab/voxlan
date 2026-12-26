@@ -374,7 +374,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
         delay: AtomicU32::new(0),
     });
     // Finding out can take a moment. Once it's on the list the user may accept it, which has to come second.
-    source.channel.send(&Msg::Codecs(decodes()))?;
+    source.channel.send(&Msg::Codecs { video: decodes(), twice: true })?;
     {
         let mut all = shared.sources.lock().unwrap();
         // A phone that changed networks comes back before its old connection times out.
@@ -470,7 +470,7 @@ fn listen(shared: &Arc<Shared>, source: &Arc<Source>, control: &TcpStream, known
                 }
                 continue;
             }
-            Msg::Seen | Msg::Codecs(_) | Msg::Fresh | Msg::Again(_) | Msg::Report(..) => continue,
+            Msg::Seen | Msg::Codecs { .. } | Msg::Fresh | Msg::Again(_) | Msg::Report(..) => continue,
             Msg::Ping => {
                 source.channel.send(&Msg::Ping)?;
                 if !source.live() && started.elapsed() > PAIRING_TIMEOUT {
@@ -624,9 +624,16 @@ fn project(shared: &Shared, source: &Weak<Source>, from: &Receiver<Reel>) {
     }
 }
 
+/// One frame of sound, and maybe the one before it again in case that got lost.
 fn heard(shared: &Shared, source: &Source, seq: u32, pcm: &[u8]) {
+    let (pcm, before) = pcm.split_at(pcm.len().min(FRAME * 2));
     if pcm.len() != FRAME * 2 {
         return;
+    }
+    if before.len() == FRAME * 2
+        && let Some(seq) = seq.checked_sub(1)
+    {
+        heard(shared, source, seq, before);
     }
     let frame: [i16; FRAME] = std::array::from_fn(|i| i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]));
     let peak = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
@@ -637,4 +644,4 @@ fn heard(shared: &Shared, source: &Source, seq: u32, pcm: &[u8]) {
     }
 }
 
-const _: () = assert!(HEADER + FRAME * 2 + 16 < 1472, "audio must fit one unfragmented datagram");
+const _: () = assert!(HEADER + FRAME * 4 + 16 < 1472, "audio must fit one unfragmented datagram");
