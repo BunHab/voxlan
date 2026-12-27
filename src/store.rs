@@ -39,6 +39,8 @@ pub struct Settings {
     pub usb: bool,
     /// The shortcut that mutes the phone, such as "ctrl+shift+m".
     pub mute_key: Option<String>,
+    /// Look for a newer voxlan once a day.
+    pub news: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +57,7 @@ impl Default for Settings {
             mute_tests: true,
             usb: false,
             mute_key: None,
+            news: true,
         }
     }
 }

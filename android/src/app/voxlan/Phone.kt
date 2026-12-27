@@ -15,7 +15,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import java.io.IOException
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.system.exitProcess
 
 /** What `src/android.rs` talks to. Its calls come from any thread and get moved to the main one. */
@@ -89,6 +92,17 @@ object Phone {
         quitIn = limit
         stay()
         MicService.current?.rest()
+    }
+
+    /** Not on the main thread. Empty if there's no telling. */
+    @JvmStatic fun leadsTo(url: String): String = try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = false
+        c.connectTimeout = 15_000
+        c.readTimeout = 15_000
+        try { c.getHeaderField("Location") ?: "" } finally { c.disconnect() }
+    } catch (e: IOException) {
+        ""
     }
 
     /** Someone is using the app, or it just lost its computer: start counting from here. */

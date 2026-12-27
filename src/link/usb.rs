@@ -205,8 +205,7 @@ fn fetch() -> Result<PathBuf, String> {
     };
     let zip = dir.join("platform-tools.zip");
     let url = format!("https://dl.google.com/android/repository/platform-tools-latest-{system}.zip");
-    let got =
-        run(Command::new(tool("curl")).args(["-fsSL", "--proto", "=https", "--max-time", "300", "-o"]).arg(&zip).arg(url)).and_then(|_| unpack(&zip, &dir));
+    let got = run(tool("curl").args(["-fsSL", "--proto", "=https", "--max-time", "300", "-o"]).arg(&zip).arg(url)).and_then(|_| unpack(&zip, &dir));
     let _ = std::fs::remove_file(&zip);
     let hint = if cfg!(target_os = "linux") { ". Install the adb package instead" } else { ". Is this computer online?" };
     got.map_err(|e| format!("Couldn't get what USB needs: {e}{hint}"))?;
@@ -219,23 +218,30 @@ fn unpack(zip: &Path, dir: &Path) -> Result<(), String> {
     if cfg!(target_os = "linux") {
         return run(Command::new("unzip").arg("-qo").arg(zip).arg("-d").arg(dir).arg("-x").args(REST));
     }
-    let mut tar = Command::new(tool("tar"));
+    let mut tar = tool("tar");
     run(tar.args(REST.iter().flat_map(|r| ["--exclude", r])).arg("-xf").arg(zip).arg("-C").arg(dir))
 }
 
 /// Windows' own, not one that came with something else and can't do as much.
-fn tool(name: &str) -> PathBuf {
-    match std::env::var_os("SystemRoot") {
-        Some(root) if cfg!(windows) => PathBuf::from(root).join("System32").join(format!("{name}.exe")),
-        _ => name.into(),
-    }
+pub fn tool(name: &str) -> Command {
+    let mut c = match std::env::var_os("SystemRoot") {
+        Some(root) if cfg!(windows) => Command::new(PathBuf::from(root).join("System32").join(format!("{name}.exe"))),
+        _ => Command::new(name),
+    };
+    quietly(&mut c);
+    c
+}
+
+/// No console window popping up.
+fn quietly(c: &mut Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000);
+    c.stdin(Stdio::null());
 }
 
 fn run(c: &mut Command) -> Result<(), String> {
-    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // No console window popping up.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000);
+    quietly(c);
+    c.stdout(Stdio::null()).stderr(Stdio::null());
     let name = Path::new(c.get_program()).file_stem().unwrap_or_default().to_string_lossy().into_owned();
     match c.status() {
         Ok(s) if s.success() => Ok(()),

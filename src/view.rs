@@ -80,6 +80,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(icon(&MARK, 22.0).color(on_air_color()))
         .child(text("voxlan").font(big(17.0)).color(k.c.text_base))
         .child(el().grow(1.0))
+        .children(s.news.as_ref().map(|version| {
+            Button::new(format!("Get {version}"))
+                .on_press(|_: &mut State, tx: &mut rune::Tx| _ = tx.open_url(crate::news::LATEST))
+                .build(&k)
+                .label(format!("Get voxlan {version}"))
+                .key("news")
+        }))
         .child(
             IconButton::new(glyph)
                 .variant(IconButtonVariant::GhostMuted)
@@ -519,6 +526,8 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let starts = Switch::new(s.desk.starts).label("Start with the computer").hide_label().on_toggle(crate::desk::toggle_starts);
         page.child(line("Start with the computer".into()).child(starts.build(k).key("starts"))).children(s.desk.trouble.clone().map(|why| quiet(k, why)))
     };
+    let news = Switch::new(s.wants_news).label("Tell me about new versions").hide_label().on_toggle(|s: &mut State| s.run(|e| e.toggle_news()));
+    let page = page.child(line("Tell me about new versions".into()).child(news.build(k).key("wants-news")));
     let v = match &s.view {
         View::Receive(v) => v,
         View::Send(v) if cfg!(any(target_os = "ios", target_os = "android", feature = "snap")) => return page.child(patience(v.patience, k)),

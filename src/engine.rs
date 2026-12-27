@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 /// Phones send, computers receive, unless told otherwise.
 pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
+/// How often to look for a newer voxlan, and how soon again if that didn't work.
+const NEWS: Duration = Duration::from_secs(24 * 3600);
+const NO_NEWS: Duration = Duration::from_secs(3600);
 const METER: Duration = Duration::from_millis(50);
 /// The camera waits this long for the computer to come back, say on a cable.
 const RECONNECT: Duration = Duration::from_secs(5);
@@ -123,6 +126,9 @@ struct Inner {
     listen: AtomicBool,
     /// The list of audio devices is out of date.
     stale: AtomicBool,
+    news: Mutex<Option<String>>,
+    /// When to look again. `None` while that's going on.
+    next_news: Mutex<Option<Instant>>,
     /// Along with the port it's for.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     usb: Mutex<Option<(u16, Usb)>>,
@@ -190,6 +196,8 @@ impl Engine {
                 shown: AtomicU64::new(0),
                 listen: AtomicBool::new(false),
                 stale: AtomicBool::new(false),
+                news: Mutex::default(),
+                next_news: Mutex::new(Some(Instant::now())),
                 #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 usb: Mutex::default(),
             }),
@@ -200,6 +208,34 @@ impl Engine {
         let e = engine.clone();
         std::thread::Builder::new().name("voxlan-engine".into()).spawn(move || e.run()).expect("thread");
         engine
+    }
+
+    /// The version of a newer voxlan, if there is one, and whether anyone wants to know.
+    pub fn news(&self) -> (Option<String>, bool) {
+        let wanted = self.inner.store.get().news;
+        (self.inner.news.lock().unwrap().clone().filter(|_| wanted), wanted)
+    }
+
+    pub fn toggle_news(&self) {
+        self.inner.store.update(|s| s.news ^= true);
+        self.inner.redraw();
+        self.inner.bell.ring();
+    }
+
+    fn look_for_news(&self) {
+        let e = self.clone();
+        std::thread::spawn(move || {
+            let mut wait = NEWS;
+            match crate::news::newer() {
+                Ok(found) => *e.inner.news.lock().unwrap() = found,
+                Err(why) => {
+                    eprintln!("voxlan: no news: {why}");
+                    wait = NO_NEWS;
+                }
+            }
+            *e.inner.next_news.lock().unwrap() = Some(Instant::now() + wait);
+            e.inner.redraw();
+        });
     }
 
     pub fn view(&self) -> View {
@@ -430,6 +466,9 @@ impl Engine {
             let rung = self.inner.bell.wait(if metering { METER } else { Duration::from_secs(1) });
             if rung || last_look.elapsed() > Duration::from_secs(1) {
                 last_look = Instant::now();
+                if self.inner.store.get().news && self.inner.next_news.lock().unwrap().take_if(|at| *at <= Instant::now()).is_some() {
+                    self.look_for_news();
+                }
                 let view = match (self.sender(), self.host()) {
                     (Some(s), _) => work.send(&self, &s),
                     (_, Some(h)) => work.receive(&self, &h),
@@ -462,13 +501,17 @@ impl Engine {
             *shown = view;
         }
         drop(shown);
-        if let Some(w) = &*self.inner.ui.lock().unwrap() {
-            w();
-        }
+        self.inner.redraw();
     }
 }
 
 impl Inner {
+    fn redraw(&self) {
+        if let Some(w) = &*self.ui.lock().unwrap() {
+            w();
+        }
+    }
+
     fn become_role(self: &Arc<Self>, sends: bool) {
         let notify = self.ringer();
         // The old one goes first: it holds the port the new one may want.

@@ -5,6 +5,7 @@ pub mod camera;
 mod desk;
 pub mod engine;
 pub mod link;
+pub mod news;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod startup;
 pub mod store;

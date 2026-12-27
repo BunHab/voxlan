@@ -33,6 +33,9 @@ pub struct State {
     pub view: View,
     pub glow: Live<f32>,
     pub preview: NativeSurface,
+    /// A newer voxlan there is, and whether to look for one.
+    pub news: Option<String>,
+    pub wants_news: bool,
     /// The settings are showing instead of everything else.
     pub settings: bool,
     pub tab: Tab,
@@ -59,6 +62,8 @@ impl State {
             view: scene::waiting(),
             glow: Live::new(0.0),
             preview: NativeSurface::new(),
+            news: None,
+            wants_news: true,
             settings: false,
             tab: Tab::Sound,
             outputs: SelectState::new(),
@@ -151,7 +156,9 @@ fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
 fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
     let Some(e) = &s.engine else { return false };
     let now = e.view();
-    let changed = now != s.view;
+    let news = e.news();
+    let changed = now != s.view || news.0 != s.news || news.1 != s.wants_news;
+    (s.news, s.wants_news) = news;
     // The camera just came on or went off, so that's what people are after.
     if films(&now) != films(&s.view) {
         s.tab = if films(&now) { Tab::Camera } else { Tab::Sound };
@@ -358,6 +365,7 @@ const SCENES: &[Scene] = &[
     ("settings", |s| {
         s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
         s.settings = true;
+        s.news = Some("1.2.0".into());
     }),
     ("camera", |s| camera(s, Tab::Camera)),
     ("look", |s| camera(s, Tab::Look)),
@@ -473,6 +481,14 @@ mod tests {
         press(&mut rt, "settings");
         rt.frame(0.2);
         assert_eq!(rt.state.tall, SIZE.1);
+    }
+
+    #[test]
+    fn news_leads_to_the_download() {
+        let mut rt = show("settings");
+        press(&mut rt, "news");
+        assert_eq!(rt.take_url_requests(), [crate::news::LATEST]);
+        assert!(show("live").find("news").is_none());
     }
 
     #[test]

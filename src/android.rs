@@ -49,6 +49,18 @@ pub fn look(l: Look) {
     });
 }
 
+/// Where a link sends you on to. Waits for the network.
+pub fn leads_to(url: &str) -> Result<String, String> {
+    let mut to = String::new();
+    java("leadsTo", |env, phone| {
+        let url = env.new_string(url)?;
+        let said = env.call_static_method(phone, "leadsTo", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&url)])?;
+        to = env.get_string(&said.l()?.into())?.into();
+        Ok(())
+    })?;
+    Ok(to)
+}
+
 /// Quits once nothing has happened for that long. `None` calls it off.
 pub fn quit_in(limit: Option<Duration>) {
     let _ = call("quitIn", "(J)V", &[JValue::Long(limit.map_or(-1, |d| d.as_millis() as i64))]);
