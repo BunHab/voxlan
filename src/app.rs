@@ -191,40 +191,59 @@ fn run(app: App<State>) {
         let to = handle.clone();
         handle.update(move |s, _| crate::desk::settle(s, to));
     }
+    let add_tray = move || {
+        if headless() || TRAY.with_borrow(Option::is_some) {
+            return;
+        }
+        // Shortcuts are display-only hints: the OS routes Cmd+Q / Ctrl+Q to the window's
+        // own menu bar, and the tray only reflects them.
+        let quit = TrayItem::action("quit", "Quit voxlan");
+        let open = TrayItem::action("open", "Open voxlan");
+        let menu = match "mod+q".parse::<rune::Shortcut>() {
+            Ok(s) => vec![open, TrayItem::Separator, quit.key_equivalent(s)],
+            Err(_) => vec![open, TrayItem::Separator, quit],
+        };
+        let icon = TrayIcon::rgba(TRAY_SIZE, TRAY_SIZE, tray_pixels()).template(true);
+        let handle = handle.clone();
+        let tray = Tray::new(TraySpec::new("app.voxlan", "voxlan", icon).tooltip("voxlan — phone as a mic").menu(menu), move |event| match event {
+            TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+            TrayEvent::Menu(_) | TrayEvent::Activate { .. } => handle.open(),
+            _ => {}
+        });
+        match tray {
+            Ok(t) => TRAY.set(Some(t)),
+            Err(e) => eprintln!("voxlan: no tray: {e}"),
+        }
+    };
+    let hidden = crate::startup::hidden();
+    let app = if hidden {
+        // Nothing tells us when there's no window, so the tray can't wait for one.
+        let (add_tray, handle) = (add_tray.clone(), app.handle());
+        app.handle().update(move |s, _| {
+            s.run(|e| e.set_visible(false));
+            add_tray();
+            if TRAY.with_borrow(Option::is_none) {
+                handle.open();
+            }
+        });
+        app.args([]).windowless()
+    } else {
+        app.keep_running()
+    };
+    let shown = app.handle();
     // Not release_gpu_when_closed: at this Rune revision, updates while the window is closed then
     // trip an assertion and take the app down in debug builds.
-    app.keep_running()
-        .on_ready(move |_| {
-            if headless() || TRAY.with_borrow(Option::is_some) {
-                return;
-            }
-            // Shortcuts are display-only hints: the OS routes Cmd+Q / Ctrl+Q to the window's
-            // own menu bar, and the tray only reflects them.
-            let quit = TrayItem::action("quit", "Quit voxlan");
-            let open = TrayItem::action("open", "Open voxlan");
-            let menu = match "mod+q".parse::<rune::Shortcut>() {
-                Ok(s) => vec![open, TrayItem::Separator, quit.key_equivalent(s)],
-                Err(_) => vec![open, TrayItem::Separator, quit],
-            };
-            let icon = TrayIcon::rgba(TRAY_SIZE, TRAY_SIZE, tray_pixels()).template(true);
-            let handle = handle.clone();
-            let tray = Tray::new(TraySpec::new("app.voxlan", "voxlan", icon).tooltip("voxlan — phone as a mic").menu(menu), move |event| match event {
-                TrayEvent::Menu(id) if id == "quit" => handle.quit(),
-                TrayEvent::Menu(_) | TrayEvent::Activate { .. } => handle.open(),
-                _ => {}
-            });
-            match tray {
-                Ok(t) => TRAY.set(Some(t)),
-                Err(e) => eprintln!("voxlan: no tray: {e}"),
-            }
-        })
-        // Without a tray there'd be no way back in, so then closing quits as usual.
-        .on_close(|_, tx| {
-            if TRAY.with_borrow(Option::is_none) {
-                tx.quit();
-            }
-        })
-        .run();
+    app.on_ready(move |_| {
+        add_tray();
+        shown.update(|s, _| s.run(|e| e.set_visible(true)));
+    })
+    // Without a tray there'd be no way back in, so then closing quits as usual.
+    .on_close(|_, tx| {
+        if TRAY.with_borrow(Option::is_none) {
+            tx.quit();
+        }
+    })
+    .run();
 }
 
 fn headless() -> bool {

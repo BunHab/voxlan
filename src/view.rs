@@ -514,6 +514,11 @@ fn settings(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         // Nobody would guess the second half.
         s.desk.mute_key.is_recording().then(|| quiet(k, "Press the keys together. Backspace leaves you without a shortcut.")),
     );
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let page = {
+        let starts = Switch::new(s.desk.starts).label("Start with the computer").hide_label().on_toggle(crate::desk::toggle_starts);
+        page.child(line("Start with the computer".into()).child(starts.build(k).key("starts"))).children(s.desk.trouble.clone().map(|why| quiet(k, why)))
+    };
     let v = match &s.view {
         View::Receive(v) => v,
         View::Send(v) if cfg!(any(target_os = "ios", target_os = "android", feature = "snap")) => return page.child(patience(v.patience, k)),

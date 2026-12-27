@@ -1,6 +1,8 @@
-//! What only computers have: a shortcut that works while another app is in front.
+//! What only computers have: a shortcut that works while another app is in front, and starting
+//! along with the computer.
 
 use crate::app::State;
+use crate::startup;
 use rune::{AppHandle, Shortcut, ShortcutError, ShortcutId, Tx};
 use rune_kit::ShortcutRecorderState;
 
@@ -11,10 +13,21 @@ pub struct Desk {
     /// Absent in headless snapshots.
     handle: Option<AppHandle<State>>,
     registered: Option<ShortcutId>,
+    /// voxlan starts along with the computer.
+    pub starts: bool,
+    /// Why that couldn't be changed.
+    pub trouble: Option<String>,
 }
 
 /// Once the app is running.
 pub fn settle(s: &mut State, handle: AppHandle<State>) {
+    // Both may have to wait for the system.
+    let to = handle.clone();
+    std::thread::spawn(move || {
+        startup::refresh();
+        let on = startup::on();
+        to.update(move |s, _| s.desk.starts = on);
+    });
     s.desk.handle = Some(handle);
     let saved = s.engine.as_ref().and_then(|e| e.mute_key()).and_then(|k| k.parse::<Shortcut>().ok());
     if let Some(key) = saved {
@@ -25,6 +38,17 @@ pub fn settle(s: &mut State, handle: AppHandle<State>) {
             s.desk.mute_key.mark_unregistered();
         }
     }
+}
+
+pub fn toggle_starts(s: &mut State) {
+    let Some(handle) = s.desk.handle.clone() else { return };
+    s.desk.starts ^= true;
+    let wanted = s.desk.starts;
+    std::thread::spawn(move || {
+        let trouble = startup::set(wanted).err();
+        let on = startup::on();
+        handle.update(move |s, _| (s.desk.starts, s.desk.trouble) = (on, trouble));
+    });
 }
 
 /// `None` is no shortcut at all.
