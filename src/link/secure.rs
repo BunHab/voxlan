@@ -197,7 +197,7 @@ impl Channel {
             Msg::VideoOff(take) => (4, &[*take]),
             Msg::Ping => (5, &[]),
             Msg::Tuning(t) => {
-                let flags = t.mirror as u8 | (t.torch as u8) << 1;
+                let flags = t.mirror as u8 | (t.torch as u8) << 1 | (t.level as u8) << 2;
                 (6, &[t.boost_db as u8, t.denoise, t.size, t.rate, t.zoom, t.brightness as u8, t.focus, t.white, t.effect, flags])
             }
             Msg::Seen => (7, &[]),
@@ -294,6 +294,7 @@ impl Reader<'_> {
                     effect: at(8, 0),
                     mirror: at(9, 0) & 1 != 0,
                     torch: at(9, 0) & 2 != 0,
+                    level: at(9, 0) & 4 != 0,
                 };
                 Msg::Tuning(t.limited())
             }
@@ -346,7 +347,20 @@ mod tests {
     #[test]
     fn settings_arrive_as_they_were_sent() {
         let (phone, desk) = pair();
-        let t = Tuning { boost_db: -3, denoise: 2, size: 1, rate: 2, zoom: 27, brightness: -4, focus: 5, white: 3, effect: 1, mirror: true, torch: true };
+        let t = Tuning {
+            boost_db: -3,
+            denoise: 2,
+            level: true,
+            size: 1,
+            rate: 2,
+            zoom: 27,
+            brightness: -4,
+            focus: 5,
+            white: 3,
+            effect: 1,
+            mirror: true,
+            torch: true,
+        };
         let l = Lens { rate: 60, zoom: (7, 70), brightness: true, focus: false, white: true, torch: true };
         let all = || {
             let film = [

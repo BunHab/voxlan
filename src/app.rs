@@ -6,7 +6,7 @@ use rune::{App, AppSpec, Key, KeyEvent, Live, NativeSurface, TextEdit, Tx};
 use rune_kit::SelectState;
 
 /// The window to begin with. It gets taller when there's more to show, like the camera.
-const SIZE: (f32, f32) = (360.0, 580.0);
+const SIZE: (f32, f32) = (360.0, 632.0);
 
 /// What the card under the microphone is about.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

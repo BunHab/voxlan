@@ -11,4 +11,5 @@ pub mod driver;
 #[path = "linux_driver.rs"]
 pub mod driver;
 pub mod jitter;
+pub mod level;
 pub mod output;

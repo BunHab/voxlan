@@ -425,7 +425,10 @@ impl Controls<'_> {
             .child(step("−", "Quieter", -3))
             .child(text(now).font(tabular(k)).color(k.c.text_muted).w(56.0).align(Align::Center))
             .child(step("+", "Louder", 3));
-        vec![boost, self.choice("Noise cancelling", &["Off", "Low", "Mid", "High"], t.denoise, |t, i| t.denoise = i)]
+        let level = self.name("Automatic volume").grow(1.0);
+        let switch = Switch::new(t.level).label("Automatic volume").hide_label().on_toggle(move |s: &mut State| s.run(|e| e.tune(phone, |t| t.level ^= true)));
+        let level = row().w_full().items_center().child(level).child(switch.build(k));
+        vec![boost, level, self.choice("Noise cancelling", &["Off", "Low", "Mid", "High"], t.denoise, |t, i| t.denoise = i)]
     }
 
     fn camera(&self, lens: Option<Lens>) -> Vec<El> {

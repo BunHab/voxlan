@@ -5,6 +5,7 @@ use super::film::{Cutter, PIECE, Throttle, WIRE_PIECE, clock};
 use super::secure::{self, Channel, FILM, Me, Msg};
 use super::{CABLE_PORT, FRAME, Lens, Notify, Tuning};
 use crate::audio::denoise::Denoiser;
+use crate::audio::level::Leveler;
 use crate::audio::output::soften;
 use crate::camera::{ASKED, HEIGHTS, RATES, Shot};
 use crate::store::Store;
@@ -185,6 +186,8 @@ struct Shared {
     denoise: AtomicU8,
     /// Only there while it's wanted. With room for what comes out of it.
     denoiser: Mutex<Option<(Denoiser, Vec<f32>)>>,
+    level: AtomicBool,
+    leveler: Mutex<Option<(Leveler, Vec<f32>)>>,
     peak: AtomicU32,
     stop: AtomicBool,
     notify: Notify,
@@ -213,6 +216,8 @@ impl Sender {
             boost: AtomicU32::default(),
             denoise: AtomicU8::default(),
             denoiser: Mutex::default(),
+            level: AtomicBool::default(),
+            leveler: Mutex::default(),
             peak: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             notify,
@@ -340,6 +345,17 @@ impl Sender {
                 clean
             }
         };
+        // After the noise is gone, so it only hears the voice.
+        let mut leveler = self.0.leveler.lock().unwrap();
+        let samples = if self.0.level.load(Relaxed) {
+            let (l, even) = leveler.get_or_insert_default();
+            even.clear();
+            l.run(samples, even);
+            &even[..]
+        } else {
+            *leveler = None;
+            samples
+        };
         let mut p = line.pending.lock().unwrap();
         let Pending { seq, pcm, before, packet } = &mut *p;
         let twice = line.twice.load(Relaxed);
@@ -432,6 +448,7 @@ impl Shared {
         t = t.limited();
         self.boost.store(10f32.powf(t.boost_db as f32 / 20.0).to_bits(), Relaxed);
         self.denoise.store(t.denoise, Relaxed);
+        self.level.store(t.level, Relaxed);
         ASKED.set_bits(self.throttle.lock().unwrap().aim(HEIGHTS[t.size as usize], RATES[t.rate as usize]));
         if t != before {
             self.store.update(|s| s.tuning = t);

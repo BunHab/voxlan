@@ -38,6 +38,8 @@ pub struct Tuning {
     pub boost_db: i8,
     /// How hard to take out noise, from 0 (not at all) to [`STRONGEST`].
     pub denoise: u8,
+    /// Keep the voice about as loud however far away it is. The boost comes on top.
+    pub level: bool,
     /// Which of [`HEIGHTS`] to film in.
     pub size: u8,
     /// Which of [`RATES`] to film at.
@@ -73,7 +75,7 @@ pub struct Lens {
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { boost_db: 0, denoise: 0, size: 3, rate: 1, zoom: 10, brightness: 0, focus: 0, white: 0, effect: 0, mirror: false, torch: false }
+        Tuning { boost_db: 0, denoise: 0, level: false, size: 3, rate: 1, zoom: 10, brightness: 0, focus: 0, white: 0, effect: 0, mirror: false, torch: false }
     }
 }
 

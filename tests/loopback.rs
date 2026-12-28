@@ -165,6 +165,34 @@ fn cleaned_up_sound_still_flows() {
 }
 
 #[test]
+fn a_quiet_voice_gets_louder() {
+    let (desk, phone) = (Store::in_memory(), Store::in_memory());
+    let (h, addr) = host(&desk);
+    let s = Sender::start(phone.clone(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    let source = h.sources()[0].clone();
+    wait("the phone's settings", || source.tuning().is_some());
+    source.tune(|t| t.level = true);
+    source.send_tuning();
+    wait("the computer's change", || phone.get().tuning.level);
+    let mix = h.mixer();
+    let mut loudest = 0f32;
+    let start = Instant::now();
+    for block in 0..900 {
+        // Words with breaks in between.
+        let volume = if block % 100 < 60 { 0.02 } else { 0.0 };
+        let tone: Vec<f32> = (0..FRAME).map(|i| ((block * FRAME + i) as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * volume).collect();
+        s.push_audio(&tone);
+        let mut buf = [0.0; FRAME];
+        mix(&mut buf);
+        loudest = buf.iter().fold(loudest, |l, s| l.max(s.abs()));
+        std::thread::sleep((start + Duration::from_millis(FRAME_MS * (block as u64 + 1))).saturating_duration_since(Instant::now()));
+    }
+    assert!(loudest > 0.045, "{loudest}");
+}
+
+#[test]
 fn turning_a_phone_down_ends_the_call() {
     let (h, addr) = host(&Store::in_memory());
     let s = Sender::start(Store::in_memory(), "phone", false, quiet());
