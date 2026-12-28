@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -129,6 +129,22 @@ pub struct Feed {
     fresh: Condvar,
 }
 
+/// A picture the way the phone sent it, for programs that can unpack it themselves.
+pub enum Strip {
+    /// H.264. `key` if it stands alone.
+    Film {
+        key: bool,
+        data: Vec<u8>,
+    },
+    Jpeg(Vec<u8>),
+}
+
+struct Tap {
+    to: SyncSender<Arc<Strip>>,
+    /// It got one that stands alone, and all since.
+    going: bool,
+}
+
 #[derive(Default)]
 struct FeedState {
     /// First phone to turn its camera on keeps the feed until it turns it off.
@@ -137,6 +153,7 @@ struct FeedState {
     picture: Option<Arc<Picture>>,
     /// When someone last looked.
     looked: Option<Instant>,
+    taps: Vec<Tap>,
 }
 
 impl Feed {
@@ -156,6 +173,35 @@ impl Feed {
     /// Unpacking pictures is work, so only while someone looks.
     fn watched(&self) -> bool {
         self.state.lock().unwrap().looked.is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+    }
+
+    /// Every picture from here on, starting with one that stands alone.
+    pub fn tap(&self) -> Receiver<Arc<Strip>> {
+        let (to, from) = sync_channel(30);
+        self.state.lock().unwrap().taps.push(Tap { to, going: false });
+        from
+    }
+
+    fn tapped(&self) -> bool {
+        !self.state.lock().unwrap().taps.is_empty()
+    }
+
+    /// Returns false if someone still needs one that stands alone.
+    fn pass(&self, from: u32, strip: Strip) -> bool {
+        let (strip, mut s) = (Arc::new(strip), self.state.lock().unwrap());
+        if s.owner != Some(from) {
+            return true;
+        }
+        s.taps.retain_mut(|t| {
+            if !t.going && matches!(*strip, Strip::Film { key: false, .. }) {
+                return true;
+            }
+            let sent = t.to.try_send(strip.clone());
+            // One that fell behind has to start over.
+            t.going = sent.is_ok();
+            !matches!(sent, Err(TrySendError::Disconnected(_)))
+        });
+        s.taps.iter().all(|t| t.going)
     }
 
     /// How many frames there have been.
@@ -453,6 +499,9 @@ fn listen(shared: &Arc<Shared>, source: &Arc<Source>, control: &TcpStream, known
                 }
                 source.channel.send(&Msg::Seen)?;
                 let started = shared.feed.start(source.session);
+                if shared.feed.tapped() {
+                    shared.feed.pass(source.session, Strip::Jpeg(jpeg.clone()));
+                }
                 shared.feed.put(source.session, Picture::Jpeg(std::mem::take(&mut jpeg)));
                 if !started {
                     continue;
@@ -566,7 +615,10 @@ fn project(shared: &Shared, source: &Weak<Source>, from: &Receiver<Reel>) {
     hurry();
     let Some(mut decoder) = Decoder::new() else { return };
     let (mut gather, mut pace) = (Gather::default(), Pace::default());
-    let mut ready: VecDeque<(Instant, u32, Picture)> = VecDeque::new();
+    let mut ready: VecDeque<(Instant, u32, Option<Picture>, Strip)> = VecDeque::new();
+    // Pictures went by without being decoded, so the next one has to stand alone.
+    let mut blind = false;
+    let mut begged = Instant::now();
     let mut reported = Instant::now();
     loop {
         let now = Instant::now();
@@ -597,25 +649,32 @@ fn project(shared: &Shared, source: &Weak<Source>, from: &Receiver<Reel>) {
             }
             None => {}
         }
-        if !shared.feed.watched() {
+        let (watched, tapped) = (shared.feed.watched(), shared.feed.tapped());
+        if !watched && !tapped {
             gather.start_over();
             ready.clear();
             continue;
         }
 
         while let Some(whole) = gather.next(now) {
-            match decoder.decode(&whole.data) {
-                Ok(Some(d)) => {
-                    let wait = pace.wait(whole.at, clock());
-                    ready.push_back((Instant::now() + wait, whole.at, Picture::Video(d)));
-                }
-                Ok(None) => {}
-                Err(_) => gather.start_over(),
+            // OBS does that on its own, so with the window closed there's nothing to do here.
+            blind = !watched || blind && !whole.key;
+            let picture = if blind { Ok(None) } else { decoder.decode(&whole.data) };
+            if picture.is_err() {
+                gather.start_over();
+                continue;
             }
+            let wait = pace.wait(whole.at, clock());
+            let strip = Strip::Film { key: whole.key, data: whole.data };
+            ready.push_back((Instant::now() + wait, whole.at, picture.ok().flatten().map(Picture::Video), strip));
         }
+        let mut behind = watched && blind;
         while ready.front().is_some_and(|(due, ..)| *due <= Instant::now()) {
-            let Some((_, at, picture)) = ready.pop_front() else { break };
-            shared.feed.put(source.session, picture);
+            let Some((_, at, picture, strip)) = ready.pop_front() else { break };
+            if let Some(picture) = picture {
+                shared.feed.put(source.session, picture);
+            }
+            behind |= tapped && !shared.feed.pass(source.session, strip);
             if let Some((ahead, _)) = *source.ahead.lock().unwrap() {
                 let took = clock().wrapping_add(ahead).wrapping_sub(at) as i32 / 1000;
                 let before = source.delay.load(Relaxed) as i32;
@@ -624,11 +683,15 @@ fn project(shared: &Shared, source: &Weak<Source>, from: &Receiver<Reel>) {
             }
         }
 
-        let (again, fresh) = gather.wants(now);
+        let (again, mut fresh) = gather.wants(now);
+        if behind && now - begged > Duration::from_millis(300) {
+            fresh = true;
+        }
         if !again.is_empty() {
             let _ = source.channel.send(&Msg::Again(again));
         }
         if fresh {
+            begged = now;
             let _ = source.channel.send(&Msg::Fresh);
         }
         if shared.feed.on() && now - reported > REPORT {

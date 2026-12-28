@@ -345,6 +345,64 @@ fn a_lost_packet_of_sound_goes_unnoticed() {
     assert!(gaps < 10, "{gaps} of {}", frames.len());
 }
 
+/// What a browser gets for that address, up to where `enough` says so.
+fn browse(url: &str, accept: &str, enough: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let (host, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let mut c = std::net::TcpStream::connect(host).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(c, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\n\r\n").unwrap();
+    let (mut all, mut buf) = (vec![], [0; 4096]);
+    while !enough(&all) {
+        match c.read(&mut buf).unwrap() {
+            0 => break,
+            n => all.extend(&buf[..n]),
+        }
+    }
+    let body = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(all.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&all[..body]));
+    all.split_off(body)
+}
+
+#[test]
+fn obs_gets_the_video_as_it_is() {
+    let (h, addr) = host(&Store::in_memory());
+    let web = voxlan::camera::web::Web::start(h.feed()).unwrap();
+    let page = browse(&web.url(), "text/html,*/*", |_| false);
+    assert!(String::from_utf8(page).unwrap().contains("VideoDecoder"));
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    s.connect(addr);
+    pair(&h, &s);
+    if voxlan::camera::decode::Decoder::new().is_none() {
+        return eprintln!("no decoder here");
+    }
+    let clip = clip();
+    let size: usize = clip.iter().map(|p| p.len() + 5).sum();
+    let url = format!("{}.film", web.url());
+    // It says that the camera is off first.
+    let watching = std::thread::spawn(move || browse(&url, "*/*", |got| got.len() > size + 400));
+    std::thread::sleep(Duration::from_millis(1200));
+    s.camera_on();
+    for (i, data) in clip.iter().chain(&clip).enumerate() {
+        s.push_shot(Shot::Video { key: i % 12 == 0, age_us: 5000, data: data.clone() });
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    let got = watching.join().unwrap();
+    let mut strips = vec![];
+    let mut rest = &got[..];
+    while let Some((len, after)) = rest.split_first_chunk::<4>()
+        && let Some((strip, after)) = after.split_at_checked(u32::from_be_bytes(*len) as usize)
+    {
+        strips.push(strip);
+        rest = after;
+    }
+    strips.retain(|s| s[0] != 3);
+    // Nobody looked at it here, so nothing had to be decoded.
+    assert_eq!(h.feed().count(), 0);
+    assert!(strips.len() >= 12, "{}", strips.len());
+    assert!(strips.iter().zip(&clip).enumerate().all(|(i, (s, p))| s[0] == (i == 0) as u8 && s[1..] == p[..]));
+}
+
 /// What adb does with a phone on a cable: whatever connects over there comes out over here.
 fn cable_to(port: u16) {
     pass_on(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, voxlan::link::CABLE_PORT)).unwrap(), port);

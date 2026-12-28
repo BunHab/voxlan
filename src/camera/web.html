@@ -1,0 +1,94 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>voxlan</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden }
+  canvas, img { display: block; width: 100%; height: 100%; object-fit: contain }
+</style>
+<canvas></canvas>
+<script>
+const canvas = document.querySelector('canvas'), pen = canvas.getContext('2d')
+let decoder, count = 0, failed = 0
+
+function show(picture) {
+  const w = picture.displayWidth ?? picture.width, h = picture.displayHeight ?? picture.height
+  if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h]
+  pen.drawImage(picture, 0, 0)
+  picture.close()
+}
+
+// The bytes after the unit that describes the video say which kind of H.264 it is.
+function codec(data) {
+  for (let i = 0; i + 6 < data.length; i++)
+    if (!data[i] && !data[i + 1] && data[i + 2] === 1 && (data[i + 3] & 31) === 7)
+      return 'avc1.' + [...data.subarray(i + 4, i + 7)].map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+function open(codec) {
+  close()
+  const mine = new VideoDecoder({ output: show, error: () => { failed++; if (decoder === mine) decoder = undefined } })
+  mine.configure({ codec, optimizeForLatency: true })
+  mine.voxlan = codec
+  decoder = mine
+}
+
+function close() {
+  if (decoder && decoder.state !== 'closed') decoder.close()
+  decoder = undefined
+}
+
+// What `kind` is, see web.rs.
+async function got(kind, data) {
+  if (kind === 3) {
+    close()
+    pen.clearRect(0, 0, canvas.width, canvas.height)
+  } else if (kind === 2) {
+    show(await createImageBitmap(new Blob([data], { type: 'image/jpeg' })))
+  } else {
+    if (kind === 1) {
+      const is = codec(data)
+      if (is && decoder?.voxlan !== is) open(is)
+    }
+    // Starts over once it can't keep up, rather than showing old pictures.
+    if (failed > 3 || decoder?.decodeQueueSize > 20) throw 'behind'
+    decoder?.decode(new EncodedVideoChunk({ type: kind ? 'key' : 'delta', timestamp: count++ * 1000, data }))
+  }
+}
+
+async function watch() {
+  const reader = (await fetch('/camera.film')).body.getReader()
+  let have = new Uint8Array(0)
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      const all = new Uint8Array(have.length + value.length)
+      all.set(have)
+      all.set(value, have.length)
+      let at = 0
+      while (all.length - at >= 4) {
+        const size = new DataView(all.buffer, at).getUint32(0)
+        if (all.length - at - 4 < size) break
+        await got(all[at + 4], all.subarray(at + 5, at + 4 + size))
+        at += 4 + size
+      }
+      have = all.subarray(at)
+    }
+  } finally {
+    reader.cancel().catch(() => {})
+    close()
+  }
+}
+
+async function run() {
+  const can = window.VideoDecoder && (await VideoDecoder.isConfigSupported({ codec: 'avc1.42e01f' }).catch(() => 0)).supported
+  while (can && failed <= 3) {
+    await watch().catch(() => {})
+    await new Promise(go => setTimeout(go, 500))
+  }
+  const img = new Image()
+  img.src = '/camera.jpeg'
+  canvas.replaceWith(img)
+}
+run()
+</script>

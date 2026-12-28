@@ -1,7 +1,8 @@
 //! Serves the camera at http://127.0.0.1:47802/camera so OBS (and its virtual camera) can use
-//! it, as JPEGs one after the other. Only this computer can connect.
+//! it. Browsers, which is what OBS has inside, get a page that shows the phone's video as it is.
+//! Everything else gets JPEGs one after the other. Only this computer can connect.
 
-use crate::link::host::Feed;
+use crate::link::host::{Feed, Strip};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -54,25 +55,62 @@ fn serve(c: &TcpStream, port: u16, feed: &Feed, stop: &AtomicBool) -> io::Result
     c.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut lines = BufReader::new(c.take(8192)).lines();
     let request = lines.next().transpose()?.unwrap_or_default();
-    let mut host = String::new();
+    let (mut host, mut browser) = (String::new(), false);
     for line in lines {
         let line = line?;
         if line.is_empty() {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("host")
-        {
-            host = v.trim().to_owned();
+        match line.split_once(':') {
+            Some((k, v)) if k.eq_ignore_ascii_case("host") => host = v.trim().to_owned(),
+            Some((k, v)) if k.eq_ignore_ascii_case("accept") => browser = v.contains("text/html"),
+            _ => {}
         }
     }
     c.set_nodelay(true)?;
     let mut c = c;
     // A web page could point its own domain at 127.0.0.1 to peek; its Host header gives it away.
     let local = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
-    if !local || !request.starts_with("GET /camera ") {
-        return c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    match request.strip_prefix("GET ").and_then(|r| r.split(' ').next()).filter(|_| local) {
+        Some("/camera") if browser => {
+            const PAGE: &str = include_str!("web.html");
+            write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{PAGE}",
+                PAGE.len()
+            )
+        }
+        Some("/camera" | "/camera.jpeg") => jpegs(c, feed, stop),
+        Some("/camera.film") => film(c, feed, stop),
+        _ => c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
     }
+}
+
+/// Four bytes for how long the rest is, then one for what it is: 0 and 1 for H.264, with 1 for a
+/// picture that stands alone, 2 for a JPEG, and 3 when the camera is off.
+fn film(mut c: &TcpStream, feed: &Feed, stop: &AtomicBool) -> io::Result<()> {
+    c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
+    let strips = feed.tap();
+    let mut out = vec![];
+    while !stop.load(Relaxed) {
+        let strip = strips.recv_timeout(Duration::from_secs(1));
+        let (kind, data) = match strip.as_deref() {
+            Ok(Strip::Film { key, data }) => (*key as u8, &data[..]),
+            Ok(Strip::Jpeg(data)) => (2, &data[..]),
+            // Also how it turns out that nobody is there any more.
+            Err(_) if !feed.on() => (3, &[][..]),
+            Err(_) => continue,
+        };
+        out.clear();
+        out.extend((data.len() as u32 + 1).to_be_bytes());
+        out.push(kind);
+        out.extend(data);
+        c.write_all(&out)?;
+    }
+    Ok(())
+}
+
+fn jpegs(mut c: &TcpStream, feed: &Feed, stop: &AtomicBool) -> io::Result<()> {
     c.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\
           Cache-Control: no-store\r\nConnection: close\r\n\r\n--frame\r\n",
