@@ -195,6 +195,8 @@ fn run(app: App<State>) {
     let app = app.titlebar(rune::Titlebar::new(view::TITLEBAR));
     let handle = app.handle();
     if !headless() {
+        // Windows wants to know who's talking.
+        let _ = rune_notify::register(&rune_notify::Identity::new("app.voxlan", "voxlan"));
         let to = handle.clone();
         handle.update(move |s, _| crate::desk::settle(s, to));
     }

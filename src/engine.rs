@@ -566,6 +566,9 @@ struct Work {
     speaker: Option<Speaker>,
     /// For listening in.
     ear: Option<Speaker>,
+    /// Phones we've already said are running out.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    warned: Vec<String>,
     previewing: Arc<AtomicBool>,
     #[cfg(any(windows, target_os = "linux"))]
     webcamming: Arc<AtomicBool>,
@@ -708,6 +711,22 @@ impl Work {
         })
     }
 
+    /// Says so once when a phone runs low, as the window is usually closed by then.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn warn(&mut self, phones: &[Phone]) {
+        for p in phones.iter().filter(|p| p.live) {
+            let Some(b) = p.battery else { continue };
+            // By name, so that a phone that drops off and comes back doesn't get another one.
+            if !b.low() {
+                self.warned.retain(|w| *w != p.name);
+            } else if !self.warned.contains(&p.name) {
+                self.warned.push(p.name.clone());
+                let title = format!("{} is at {}%", p.name, b.percent);
+                rune_notify::post(&rune_notify::Notification::new("battery", title).body("Plug it in to keep your microphone going."));
+            }
+        }
+    }
+
     fn receive(&mut self, e: &Engine, h: &Arc<Host>) -> View {
         self.mic = None;
         self.camera = None;
@@ -733,6 +752,8 @@ impl Work {
             })
             .collect();
         self.live = phones.iter().any(|p| p.live);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.warn(&phones);
 
         let settings = e.inner.store.get();
         if !std::mem::replace(&mut self.settled, true) {
