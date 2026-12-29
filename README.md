@@ -31,13 +31,15 @@ Get it on both your phone and your computer:
   <img src="docs/computer-live.png" width="400" alt="The computer receiving the phone">
 </p>
 
-If you're too quiet, turn up **Mic boost**. If there's a fan or traffic behind you, turn on **Noise cancelling**. Both work from either device.
+If you're too quiet, turn up **Mic boost**. If you move around, turn on **Automatic volume**. If there's a fan or traffic behind you, turn on **Noise cancelling**. All of them work from either device.
 
 To hear yourself live, put on headphones and press **Test audio** on the computer. Other apps hear nothing meanwhile, unless you change that in the settings.
 
 Once it's live you can turn the phone's screen off, and the mic keeps going.
 
 Closing or minimizing voxlan leaves it running. To stop it, use **Quit** in the tray or menu bar, or in the notification on Android.
+
+In the computer's settings you can also set a shortcut that mutes the phone, and have voxlan start with the computer.
 
 The Android app also quits after 30 seconds without a computer. You can pick a longer time, or never, in its settings.
 
