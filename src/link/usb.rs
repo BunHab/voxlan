@@ -233,7 +233,7 @@ pub fn tool(name: &str) -> Command {
 }
 
 /// No console window popping up.
-fn quietly(c: &mut Command) {
+pub fn quietly(c: &mut Command) {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000);
     c.stdin(Stdio::null());

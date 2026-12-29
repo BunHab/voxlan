@@ -1,10 +1,11 @@
-//! What only computers have: a shortcut that works while another app is in front, and starting
-//! along with the computer.
+//! What only computers have: a shortcut that works while another app is in front, starting along
+//! with the computer, and updating.
 
 use crate::app::State;
-use crate::startup;
+use crate::{news, startup, update};
 use rune::{AppHandle, Shortcut, ShortcutError, ShortcutId, Tx};
 use rune_kit::ShortcutRecorderState;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct Desk {
@@ -17,6 +18,9 @@ pub struct Desk {
     pub starts: bool,
     /// Why that couldn't be changed.
     pub trouble: Option<String>,
+    /// What an update would replace, if it can.
+    pub place: Option<PathBuf>,
+    pub updating: bool,
 }
 
 /// Once the app is running.
@@ -25,8 +29,9 @@ pub fn settle(s: &mut State, handle: AppHandle<State>) {
     let to = handle.clone();
     std::thread::spawn(move || {
         startup::refresh();
-        let on = startup::on();
-        to.update(move |s, _| s.desk.starts = on);
+        update::tidy();
+        let (on, place) = (startup::on(), update::place());
+        to.update(move |s, _| (s.desk.starts, s.desk.place) = (on, place));
     });
     s.desk.handle = Some(handle);
     let saved = s.engine.as_ref().and_then(|e| e.mute_key()).and_then(|k| k.parse::<Shortcut>().ok());
@@ -38,6 +43,43 @@ pub fn settle(s: &mut State, handle: AppHandle<State>) {
             s.desk.mute_key.mark_unregistered();
         }
     }
+}
+
+/// Gets that version and starts it, or shows where to get it.
+pub fn update(s: &mut State, version: String, tx: &mut Tx) {
+    let (Some(handle), Some(place)) = (s.desk.handle.clone(), s.desk.place.clone()) else {
+        let _ = tx.open_url(news::GET);
+        return;
+    };
+    if std::mem::replace(&mut s.desk.updating, true) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let done = update::install(&place, &version);
+        if done == Ok(true) {
+            return restart(&handle, &place);
+        }
+        handle.update(move |s, _| {
+            s.desk.updating = false;
+            if let Err(why) = done {
+                // The button leads to the download page from here on.
+                s.desk.place = None;
+                s.settings = false;
+                s.run(|e| e.complain(format!("Couldn't update: {why}. Press Get to download it yourself.")));
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn restart(handle: &AppHandle<State>, place: &Path) {
+    let _ = update::start_after(place);
+    handle.quit();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restart(handle: &AppHandle<State>, _: &Path) {
+    handle.relaunch();
 }
 
 pub fn toggle_starts(s: &mut State) {

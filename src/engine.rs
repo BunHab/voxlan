@@ -456,6 +456,11 @@ impl Engine {
     #[cfg(not(any(windows, target_os = "linux")))]
     pub fn toggle_webcam(&self) {}
 
+    /// Shows what went wrong.
+    pub fn complain(&self, why: String) {
+        self.inner.complain()(why);
+    }
+
     /// Nothing is left running that voxlan started.
     pub fn quit(&self) {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]

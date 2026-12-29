@@ -372,7 +372,7 @@ const SCENES: &[Scene] = &[
     ("settings", |s| {
         s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
         s.settings = true;
-        s.news = Some("1.2.0".into());
+        s.news = Some("9.0.0".into());
     }),
     ("camera", |s| camera(s, Tab::Camera)),
     ("look", |s| camera(s, Tab::Look)),
@@ -494,7 +494,7 @@ mod tests {
     fn news_leads_to_the_download() {
         let mut rt = show("settings");
         press(&mut rt, "news");
-        assert_eq!(rt.take_url_requests(), [crate::news::LATEST]);
+        assert_eq!(rt.take_url_requests(), [crate::news::GET]);
         assert!(show("live").find("news").is_none());
     }
 

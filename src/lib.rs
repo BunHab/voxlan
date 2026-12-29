@@ -10,6 +10,8 @@ pub mod news;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod startup;
 pub mod store;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod update;
 mod view;
 
 #[cfg(target_os = "android")]

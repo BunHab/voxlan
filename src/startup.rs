@@ -4,8 +4,9 @@
 /// Leaves the window closed. There's the tray to open it with.
 pub const HIDDEN: &str = "--hidden";
 
+/// Not after an update though, as someone was just looking at it.
 pub fn hidden() -> bool {
-    std::env::args().any(|a| a == HIDDEN)
+    std::env::var_os("RUNE_RELAUNCH_AFTER").is_none() && std::env::args().any(|a| a == HIDDEN)
 }
 
 /// voxlan may have been moved or updated since it was turned on.

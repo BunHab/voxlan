@@ -80,13 +80,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(icon(&MARK, 22.0).color(on_air_color()))
         .child(text("voxlan").font(big(17.0)).color(k.c.text_base))
         .child(el().grow(1.0))
-        .children(s.news.as_ref().map(|version| {
-            Button::new(format!("Get {version}"))
-                .on_press(|_: &mut State, tx: &mut rune::Tx| _ = tx.open_url(crate::news::LATEST))
-                .build(&k)
-                .label(format!("Get voxlan {version}"))
-                .key("news")
-        }))
+        .children(s.news.as_ref().map(|version| newer(s, version, &k)))
         .child(
             IconButton::new(glyph)
                 .variant(IconButtonVariant::GhostMuted)
@@ -125,6 +119,25 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(header)
         .child(body);
     rune_kit::root(page, layer)
+}
+
+/// Gets the version that just came out.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn newer(s: &State, version: &str, k: &Kit) -> El {
+    let (name, wanted) = (format!("Get voxlan {version}"), version.to_owned());
+    let label = match s.desk.place {
+        _ if s.desk.updating => "Updating…".to_owned(),
+        Some(_) => "Update".to_owned(),
+        None => format!("Get {version}"),
+    };
+    let button = Button::new(label).disabled(s.desk.updating).on_press(move |s: &mut State, tx: &mut rune::Tx| crate::desk::update(s, wanted.clone(), tx));
+    button.build(k).label(name).key("news")
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn newer(_: &State, version: &str, k: &Kit) -> El {
+    let button = Button::new(format!("Get {version}")).on_press(|_: &mut State, tx: &mut rune::Tx| _ = tx.open_url(crate::news::GET));
+    button.build(k).label(format!("Get voxlan {version}")).key("news")
 }
 
 fn quiet(k: &Kit, s: impl Into<String>) -> El {

@@ -2,6 +2,8 @@
 //! is, which has its version in it, so that's all this asks for.
 
 pub const LATEST: &str = "https://github.com/BunHab/voxlan/releases/latest";
+/// Where to get it. Android can install the file right from the browser.
+pub const GET: &str = if cfg!(target_os = "android") { "https://github.com/BunHab/voxlan/releases/latest/download/voxlan.apk" } else { LATEST };
 
 /// The version to get, if it isn't this one. Waits for the network, and fails without one.
 pub fn newer() -> Result<Option<String>, String> {
