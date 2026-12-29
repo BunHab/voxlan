@@ -3,7 +3,7 @@
 use super::discovery::{self, Beacon};
 use super::film::{Gather, Pace, clock};
 use super::secure::{self, Channel, FILM, HEADER, Me, Msg};
-use super::{FRAME, Lens, Notify, STREAM_PORT, Tuning};
+use super::{Battery, FRAME, Lens, Notify, STREAM_PORT, Tuning};
 use crate::audio::jitter::Jitter;
 use crate::camera::{Picture, decode::Decoder};
 use crate::store::Store;
@@ -46,6 +46,7 @@ pub struct Source {
     /// How often the phone was told to change that, and hasn't answered yet.
     told: AtomicU32,
     lens: Mutex<Option<Lens>>,
+    battery: Mutex<Option<Battery>>,
     wired: AtomicBool,
     peak: AtomicU32,
     /// Only there once it has filmed.
@@ -83,6 +84,11 @@ impl Source {
     /// The camera it's filming with, if it is.
     pub fn lens(&self) -> Option<Lens> {
         *self.lens.lock().unwrap()
+    }
+
+    /// Older phones don't say.
+    pub fn battery(&self) -> Option<Battery> {
+        *self.battery.lock().unwrap()
     }
 
     /// `None` until the phone says so.
@@ -431,6 +437,7 @@ fn serve(shared: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
         tuning: Mutex::default(),
         told: AtomicU32::new(0),
         lens: Mutex::default(),
+        battery: Mutex::default(),
         wired: AtomicBool::new(false),
         peak: AtomicU32::new(0),
         reel: Mutex::default(),
@@ -480,6 +487,7 @@ fn listen(shared: &Arc<Shared>, source: &Arc<Source>, control: &TcpStream, known
                 *source.tuning.lock().unwrap() = Some(t);
             }
             Msg::Lens(l) => *source.lens.lock().unwrap() = Some(l),
+            Msg::Battery(b) => *source.battery.lock().unwrap() = Some(b),
             Msg::Sound(seq, pcm) => {
                 if !source.wired.swap(true, Relaxed) {
                     hurry();

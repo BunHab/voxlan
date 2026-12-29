@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -92,6 +93,16 @@ object Phone {
         quitIn = limit
         stay()
         MicService.current?.rest()
+    }
+
+    /** How full it is, plus 256 while it's charging. Negative if there's no telling. Only asked now and then, as listening would wake the phone for every change. */
+    @JvmStatic fun battery(): Int {
+        val battery = app.getSystemService(BatteryManager::class.java)
+        val percent = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        // isCharging can take 15 minutes to notice the charger.
+        val status = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS)
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        return if (percent in 0..100) percent + (if (charging) 256 else 0) else -1
     }
 
     /** Not on the main thread. Empty if there's no telling. */

@@ -326,6 +326,7 @@ mod scene {
             approved: live,
             live,
             muted: false,
+            battery: Some(crate::link::Battery { percent: 82, charging: false }),
             tuning: Some(tuning()),
             lens: None,
             wired: false,
@@ -355,6 +356,10 @@ const SCENES: &[Scene] = &[
     ("live", |s| {
         s.view = View::Receive(scene::receiving(vec![scene::phone(true)]));
         s.glow.set(glow(0.6));
+    }),
+    ("low", |s| {
+        let battery = Some(crate::link::Battery { percent: 9, charging: false });
+        s.view = View::Receive(scene::receiving(vec![Phone { battery, ..scene::phone(true) }]));
     }),
     ("listening", |s| {
         let mut v = scene::receiving(vec![scene::phone(true)]);

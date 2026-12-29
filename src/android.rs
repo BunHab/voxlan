@@ -3,7 +3,7 @@
 use crate::audio::aaudio;
 use crate::audio::capture::{OnError, OnSamples};
 use crate::camera::{self, EFFECTS, Format, Look, OnShot, Shot};
-use crate::link::Lens;
+use crate::link::{Battery, Lens};
 use crate::store;
 use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
@@ -47,6 +47,18 @@ pub fn look(l: Look) {
         let args = [zoom, brightness, focus, white, JValue::Bool(l.mirror.into()), JValue::Bool(l.torch.into()), JValue::Object(&colors)];
         env.call_static_method(phone, "look", "(IIIIZZ[F)V", &args).map(drop)
     });
+}
+
+/// `None` if the phone doesn't know either.
+pub fn battery() -> Option<Battery> {
+    let mut said = -1;
+    java("battery", |env, phone| {
+        said = env.call_static_method(phone, "battery", "()I", &[])?.i()?;
+        Ok(())
+    })
+    .ok()?;
+    let percent = said & 0xFF;
+    (said >= 0 && percent <= 100).then_some(Battery { percent: percent as u8, charging: said & 0x100 != 0 })
 }
 
 /// Where a link sends you on to. Waits for the network.

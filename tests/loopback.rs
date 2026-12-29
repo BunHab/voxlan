@@ -232,6 +232,23 @@ fn mute_and_camera_state_get_across() {
 }
 
 #[test]
+fn the_computer_knows_how_full_the_phone_is() {
+    use voxlan::link::Battery;
+    let (h, addr) = host(&Store::in_memory());
+    let s = Sender::start(Store::in_memory(), "phone", false, quiet());
+    // Before there's anyone to tell.
+    let full = Battery { percent: 100, charging: true };
+    s.set_battery(full);
+    s.connect(addr);
+    pair(&h, &s);
+    wait("the battery", || h.sources()[0].battery() == Some(full));
+    let low = Battery { percent: 15, charging: false };
+    s.set_battery(low);
+    wait("less of it", || h.sources()[0].battery() == Some(low));
+    assert!(low.low() && !full.low());
+}
+
+#[test]
 fn the_computer_can_mute_the_phone() {
     let (h, addr) = host(&Store::in_memory());
     let s = Sender::start(Store::in_memory(), "phone", false, quiet());

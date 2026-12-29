@@ -264,9 +264,16 @@ fn live_phone(p: &Phone, k: &Kit) -> El {
         Phone { muted: true, .. } => "Muted".to_owned(),
         // Nobody is taking the sound yet, so there's nothing to measure.
         Phone { latency_ms: 0, .. } => "Connected".to_owned(),
-        _ => format!("Live{}, sound {} ms behind", if p.wired { " over USB" } else { "" }, p.latency_ms),
+        _ => format!("Live{}, {} ms behind", if p.wired { " over USB" } else { "" }, p.latency_ms),
     };
-    col().key(format!("phone-{}", p.session)).items_center().gap(4.0).child(title(k, p.name.clone())).child(text(state).font(tabular(k)).color(k.c.text_muted))
+    let part = |s: String, color| text(s).font(tabular(k)).color(color);
+    let battery = p.battery.map(|b| {
+        let color = if b.low() { k.c.danger.fg } else { k.c.text_muted };
+        part(format!("{} {}%", if b.charging { "charging at" } else { "battery" }, b.percent), color).key("battery")
+    });
+    let comma = if battery.is_some() { "," } else { "" };
+    let state = row().gap(5.0).child(part(state + comma, k.c.text_muted)).children(battery);
+    col().key(format!("phone-{}", p.session)).items_center().gap(4.0).child(title(k, p.name.clone())).child(state)
 }
 
 fn picture(s: &State, url: &str, v: &ReceiveView, k: &Kit) -> El {

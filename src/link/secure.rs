@@ -4,7 +4,7 @@
 //! man in the middle from grinding keys until both screens agree, the sender commits to its key
 //! and a nonce before it learns the receiver's nonce.
 
-use super::{Lens, Tuning};
+use super::{Battery, Lens, Tuning};
 use crate::store::clean_name;
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -100,6 +100,7 @@ pub enum Msg {
     Echo(u32, u32),
     /// A numbered piece of H.264, for lines that don't do datagrams.
     Film(u32, Vec<u8>),
+    Battery(Battery),
 }
 
 fn read_frame(s: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -211,6 +212,7 @@ impl Channel {
             Msg::Again(pieces) => (12, &pieces.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<_>>()),
             Msg::Report(clock, lost, late) => (13, &[&clock.to_be_bytes()[..], &lost.to_be_bytes(), &late.to_be_bytes()].concat()),
             Msg::Echo(theirs, ours) => (14, &[theirs.to_be_bytes(), ours.to_be_bytes()].concat()),
+            Msg::Battery(b) => (16, &[b.percent, b.charging as u8]),
             Msg::Film(n, piece) => (15, &[&n.to_be_bytes(), &piece[..]].concat()),
         };
         self.send_raw(kind, body)
@@ -310,6 +312,7 @@ impl Reader<'_> {
             13 if body.len() >= 8 => Msg::Report(word(0), u16::from_be_bytes([body[4], body[5]]), u16::from_be_bytes([body[6], body[7]])),
             14 if body.len() >= 8 => Msg::Echo(word(0), word(4)),
             15 if body.len() > 4 => Msg::Film(word(0), body.split_off(4)),
+            16 if body.len() >= 2 => Msg::Battery(Battery { percent: body[0].min(100), charging: body[1] != 0 }),
             // Unknown kinds come from newer versions. Harmless.
             _ => Msg::Ping,
         })
@@ -370,6 +373,7 @@ mod tests {
                 Msg::Again(vec![7, 1 << 30]),
                 Msg::Report(1 << 31, 40, 700),
                 Msg::Echo(5, 6),
+                Msg::Battery(Battery { percent: 42, charging: true }),
                 Msg::Film(3, vec![4, 5]),
             ];
             [Msg::Tuning(t), Msg::Lens(l), Msg::Sound(9, vec![1, 2, 3]), Msg::VideoOff(4)].into_iter().chain(film)

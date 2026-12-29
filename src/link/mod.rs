@@ -31,6 +31,20 @@ pub const STREAM_PORT: u16 = 47_801;
 /// Where a phone on a USB cable finds the computer, on its own loopback. See [`usb`].
 pub const CABLE_PORT: u16 = 47_803;
 
+/// How full the phone is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Battery {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+impl Battery {
+    /// Someone should plug it in.
+    pub fn low(self) -> bool {
+        self.percent <= 15 && !self.charging
+    }
+}
+
 /// How the phone treats its microphone and camera. Either end can change it, and the phone remembers.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

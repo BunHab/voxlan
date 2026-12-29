@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audio;
+mod battery;
 pub mod camera;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod desk;

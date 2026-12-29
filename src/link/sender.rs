@@ -3,7 +3,7 @@
 use super::discovery::{self, Found, look, short_id};
 use super::film::{Cutter, PIECE, Throttle, WIRE_PIECE, clock};
 use super::secure::{self, Channel, FILM, Me, Msg};
-use super::{CABLE_PORT, FRAME, Lens, Notify, Tuning};
+use super::{Battery, CABLE_PORT, FRAME, Lens, Notify, Tuning};
 use crate::audio::denoise::Denoiser;
 use crate::audio::level::Leveler;
 use crate::audio::output::soften;
@@ -181,6 +181,7 @@ struct Shared {
     video: AtomicBool,
     throttle: Mutex<Throttle>,
     lens: Mutex<Option<Lens>>,
+    battery: Mutex<Option<Battery>>,
     /// The store's tuning, where the capture thread can get at it. The boost is a factor, as bits.
     boost: AtomicU32,
     denoise: AtomicU8,
@@ -213,6 +214,7 @@ impl Sender {
             video: AtomicBool::new(false),
             throttle: Mutex::default(),
             lens: Mutex::default(),
+            battery: Mutex::default(),
             boost: AtomicU32::default(),
             denoise: AtomicU8::default(),
             denoiser: Mutex::default(),
@@ -313,6 +315,12 @@ impl Sender {
     pub fn set_lens(&self, lens: Lens) {
         *self.0.lens.lock().unwrap() = Some(lens);
         self.0.tell(&Msg::Lens(lens));
+    }
+
+    /// Can wait on the network.
+    pub fn set_battery(&self, battery: Battery) {
+        *self.0.battery.lock().unwrap() = Some(battery);
+        self.0.tell(&Msg::Battery(battery));
     }
 
     pub fn camera_on(&self) {
@@ -687,6 +695,10 @@ impl Shared {
                 let lens = *self.lens.lock().unwrap();
                 if let Some(l) = lens {
                     line.channel.send(&Msg::Lens(l))?;
+                }
+                let battery = *self.battery.lock().unwrap();
+                if let Some(b) = battery {
+                    line.channel.send(&Msg::Battery(b))?;
                 }
                 self.set(|s| {
                     if s.phase != Phase::Idle {

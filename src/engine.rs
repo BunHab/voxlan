@@ -8,7 +8,7 @@ use crate::link::host::{Feed, Host};
 use crate::link::sender::{Phase, Sender, Status};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::link::usb::Usb;
-use crate::link::{Cable, Lens, Notify, Tuning, discovery};
+use crate::link::{Battery, Cable, Lens, Notify, Tuning, discovery};
 use crate::store::{Store, device_name};
 use rune::{Live, NativeSurface};
 use std::net::{Ipv4Addr, UdpSocket};
@@ -22,6 +22,8 @@ pub const SENDS_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "andr
 const NEWS: Duration = Duration::from_secs(24 * 3600);
 const NO_NEWS: Duration = Duration::from_secs(3600);
 const METER: Duration = Duration::from_millis(50);
+/// How often to look at the battery, which is plenty for how fast it changes.
+const BATTERY: Duration = Duration::from_secs(60);
 /// The camera waits this long for the computer to come back, say on a cable.
 const RECONNECT: Duration = Duration::from_secs(5);
 
@@ -79,6 +81,8 @@ pub struct Phone {
     pub approved: bool,
     pub live: bool,
     pub muted: bool,
+    /// Older phones don't say, nor do computers.
+    pub battery: Option<Battery>,
     /// Older phones don't say.
     pub tuning: Option<Tuning>,
     pub lens: Option<Lens>,
@@ -557,6 +561,8 @@ struct Work {
     camera: Option<Camera>,
     /// What the computer was last told about it.
     lens: Option<Lens>,
+    /// The same, and when to look again.
+    battery: (Option<Battery>, Option<Instant>),
     speaker: Option<Speaker>,
     /// For listening in.
     ear: Option<Speaker>,
@@ -632,6 +638,17 @@ impl Work {
             }
         }
 
+        if self.live && self.battery.1.is_none_or(|at| at <= Instant::now()) {
+            let now = crate::battery::read();
+            // An iPhone takes a moment the first time.
+            let wait = if now.is_none() && self.battery.1.is_none() { Duration::from_secs(2) } else { BATTERY };
+            self.battery.1 = Some(Instant::now() + wait);
+            if let Some(b) = now.filter(|_| now != self.battery.0) {
+                self.battery.0 = now;
+                e.sending(move |s| s.set_battery(b));
+            }
+        }
+
         // The computer may have changed it. This outlasts switching sides.
         let muted = s.muted();
         e.inner.muted.store(muted, Relaxed);
@@ -694,6 +711,8 @@ impl Work {
     fn receive(&mut self, e: &Engine, h: &Arc<Host>) -> View {
         self.mic = None;
         self.camera = None;
+        // A new sender starts out not knowing it.
+        self.battery = (None, None);
         self.last_live = None;
         let phones: Vec<Phone> = h
             .sources()
@@ -705,6 +724,7 @@ impl Work {
                 approved: s.approved(),
                 live: s.live(),
                 muted: s.muted(),
+                battery: s.battery(),
                 tuning: s.tuning(),
                 lens: s.lens(),
                 wired: s.wired(),
