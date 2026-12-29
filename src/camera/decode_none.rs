@@ -1,4 +1,4 @@
-//! For systems without an H.264 decoder that's always there. Phones send those JPEGs.
+//! Android only sends video, so far.
 
 use super::yuv::Planes;
 use rune::NativeSurface;

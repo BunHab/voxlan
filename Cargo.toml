@@ -97,7 +97,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
-# For OBS, which takes nothing better in a link.
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# For programs that open the camera's link and take nothing better.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(windows)'.build-dependencies]

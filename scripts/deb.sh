@@ -8,7 +8,7 @@ sed -i -e 's/^Maintainer:.*/Maintainer: BunHab <BunHab@users.noreply.github.com>
   -e 's/^Description:.*/Description: Use your phone as a wireless mic and webcam/' "$dir/DEBIAN/control"
 cat >> "$dir/DEBIAN/control" <<END
 Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libpulse0, pulseaudio-utils
-Recommends: libvulkan1, mesa-vulkan-drivers, pkexec | policykit-1
+Recommends: libvulkan1, mesa-vulkan-drivers, pkexec | policykit-1, curl, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec59 | libavcodec58
 Suggests: v4l2loopback-dkms, adb
 Homepage: https://github.com/BunHab/voxlan
 END

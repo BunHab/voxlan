@@ -10,9 +10,14 @@ pub mod decode;
 #[cfg(windows)]
 #[path = "decode_windows.rs"]
 pub mod decode;
-#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+#[cfg(target_os = "linux")]
+#[path = "decode_linux.rs"]
+pub mod decode;
+#[cfg(target_os = "android")]
 #[path = "decode_none.rs"]
 pub mod decode;
+#[cfg(any(windows, target_os = "linux"))]
+mod nv12;
 pub mod web;
 #[cfg(windows)]
 #[path = "windows_webcam.rs"]
