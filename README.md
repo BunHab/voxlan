@@ -14,6 +14,8 @@ Get it on both your phone and your computer:
 - [Android](https://github.com/BunHab/voxlan/releases/latest/download/voxlan.apk)
 - [iPhone](https://github.com/BunHab/voxlan/releases/latest/download/voxlan-unsigned.ipa), which you have to sign with your own Apple ID (Sideloadly and AltStore can do that)
 
+When there's a newer version, **Update** shows up at the top of the computer's window. It downloads it and starts it again by itself. On the phone, **Get** downloads the new one for you to install.
+
 ## Pairing
 
 1. Open voxlan on both devices, on the same Wi-Fi.
@@ -35,7 +37,7 @@ If you're too quiet, turn up **Mic boost**. If you move around, turn on **Automa
 
 To hear yourself live, put on headphones and press **Test audio** on the computer. Other apps hear nothing meanwhile, unless you change that in the settings.
 
-Once it's live you can turn the phone's screen off, and the mic keeps going.
+Once it's live you can turn the phone's screen off, and the mic keeps going. The computer shows the phone's battery, and tells you when it's down to 15%.
 
 Closing or minimizing voxlan leaves it running. To stop it, use **Quit** in the tray or menu bar, or in the notification on Android.
 
